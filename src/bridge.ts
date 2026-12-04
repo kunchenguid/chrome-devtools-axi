@@ -6,6 +6,7 @@
  *   POST /call  { name, args }  → { result }
  *   GET  /tools                 → [{ name, description }]
  *   GET  /health                → { status: "ok", session } or 503 { status: "error", error }
+ *   POST /shutdown              → { status: "ok" }, then the bridge shuts down
  *   GET  /health?deep=1         → also verifies the attached CDP target; 503 may include reason,
  *                                 200 adds pageIdentityChanged when the probe consumed
  *                                 chrome-devtools-mcp's one-shot reconnect marker *and*
@@ -63,6 +64,11 @@ import {
   resolveIdleTimeoutMs,
   type IdleTracker,
 } from "./idle.js";
+import {
+  isSandboxMode,
+  resolveSandboxExecutablePath,
+  SANDBOX_CHROME_ARGS,
+} from "./sandbox.js";
 import { clearSelectedPageId } from "./selected-page.js";
 import {
   resolveSessionName,
@@ -517,6 +523,22 @@ async function handleCallRequest(
   writeJson(res, 200, { result: text });
 }
 
+/**
+ * Bridge-owned callbacks for {@link handleBridgeRequest}, injected so unit
+ * tests stay free of process exits and log output unless they opt in.
+ */
+export interface BridgeRequestHooks {
+  /**
+   * Serve `POST /shutdown` by calling this after the response is sent. It lets
+   * `stop` end a bridge it cannot signal: inside a process sandbox (macOS
+   * Seatbelt) a command may signal only processes it started itself, so the
+   * CLI cannot SIGTERM a bridge an earlier command spawned.
+   */
+  onShutdown?: () => void;
+  /** Called with the reason each failed deep `/health` probe returns. */
+  onProbeFailure?: (reason: string) => void;
+}
+
 export async function handleBridgeRequest(
   client: BridgeClient,
   req: IncomingMessage,
@@ -524,6 +546,7 @@ export async function handleBridgeRequest(
   sessionName?: string,
   logForbidden?: (message: string) => void,
   onPageIdentityChanged?: () => boolean | void,
+  hooks: BridgeRequestHooks = {},
 ): Promise<void> {
   res.setHeader("Content-Type", "application/json");
 
@@ -557,6 +580,7 @@ export async function handleBridgeRequest(
       if (deep) {
         const probe = await isBridgeTargetReachable(client);
         if (!probe.ok) {
+          hooks.onProbeFailure?.(probe.reason);
           writeJson(res, 503, {
             status: "error",
             error: "CDP target unreachable",
@@ -591,6 +615,12 @@ export async function handleBridgeRequest(
       await handleCallRequest(client, req, res, onPageIdentityChanged);
       return;
     }
+
+    if (req.method === "POST" && req.url === "/shutdown" && hooks.onShutdown) {
+      writeJson(res, 200, { status: "ok" });
+      res.once("finish", hooks.onShutdown);
+      return;
+    }
   } catch (error) {
     writeJson(res, 500, { error: getErrorMessage(error) });
     return;
@@ -611,7 +641,20 @@ export function createBridgeServer(
   client: BridgeClient,
   sessionName?: string,
   idle?: IdleTracker,
+  onShutdown?: () => void,
 ): Server {
+  // `ensureBridge` deep-probes every 500ms while a bridge starts, so log each
+  // distinct failure reason once: enough for the bridge log to explain a
+  // browser that never came up without repeating it per poll.
+  let lastProbeFailure: string | undefined;
+  const hooks: BridgeRequestHooks = {
+    onShutdown,
+    onProbeFailure: (reason) => {
+      if (reason === lastProbeFailure) return;
+      lastProbeFailure = reason;
+      logBridgeMessage(`Deep health probe failed: ${reason}`);
+    },
+  };
   return createServer((req, res) => {
     const end = idle?.begin();
     if (end) res.once("close", () => end(isIdleActivity(req)));
@@ -622,6 +665,7 @@ export function createBridgeServer(
       sessionName,
       logBridgeMessage,
       clearSelectedPageId,
+      hooks,
     );
   });
 }
@@ -692,11 +736,16 @@ export function buildTransportArgs(): string[] {
   const browserUrl = process.env.CHROME_DEVTOOLS_AXI_BROWSER_URL;
   const userDataDir = process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR;
   const channel = process.env.CHROME_DEVTOOLS_AXI_CHANNEL?.trim();
+  const launchesBrowser = !autoConnect && !browserUrl;
+  // Sandbox mode (src/sandbox.ts) only shapes a browser we launch. An explicit
+  // binary or channel still wins over the detected chrome-headless-shell, and
+  // explicit CHROME_ARGS replace the sandbox flags.
+  const sandbox = launchesBrowser && isSandboxMode();
+  const extraChromeArgs = process.env.CHROME_DEVTOOLS_AXI_CHROME_ARGS?.trim();
   const executablePath =
-    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH?.trim();
-  const launchesExecutablePath = Boolean(
-    executablePath && !autoConnect && !browserUrl,
-  );
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH?.trim() ||
+    (sandbox && !channel ? resolveSandboxExecutablePath() : undefined);
+  const launchesExecutablePath = Boolean(executablePath && launchesBrowser);
 
   if (autoConnect) {
     // Chrome 144+ built-in remote debugging via chrome://inspect/#remote-debugging.
@@ -748,6 +797,11 @@ export function buildTransportArgs(): string[] {
     for (const arg of KEYCHAIN_ISOLATION_CHROME_ARGS) {
       args.push(`--chrome-arg=${arg}`);
     }
+    if (sandbox && !extraChromeArgs) {
+      for (const arg of SANDBOX_CHROME_ARGS) {
+        args.push(`--chrome-arg=${arg}`);
+      }
+    }
     // Launch modes only, like `--chrome-arg`: an attached browser is already
     // running, so which binary it came from is not ours to choose. This maps
     // chrome-devtools-mcp's `--executablePath` so a launched browser can be a
@@ -771,9 +825,8 @@ export function buildTransportArgs(): string[] {
     args.push(`--channel=${channel}`);
   }
 
-  const extraChromeArgs = process.env.CHROME_DEVTOOLS_AXI_CHROME_ARGS;
   if (extraChromeArgs) {
-    for (const arg of extraChromeArgs.trim().split(/\s+/)) {
+    for (const arg of extraChromeArgs.split(/\s+/)) {
       args.push(`--chrome-arg=${arg}`);
     }
   }
@@ -1008,12 +1061,21 @@ export function resolveTransport(
   return { kind: "stdio", spec: resolveTransportSpec(probe) };
 }
 
-/** Preserve the SDK defaults and the MCP usage-statistics opt-out switches. */
+/**
+ * Preserve the SDK defaults, the MCP usage-statistics opt-out switches, and
+ * `TMPDIR`. The SDK defaults omit `TMPDIR` on POSIX, so without it a launched
+ * Chrome's throwaway `--isolated` profile lands in `/tmp` rather than the
+ * user's temp directory, which a process sandbox may not allow.
+ */
 export function buildMcpChildEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   const childEnv = getDefaultEnvironment();
-  for (const key of ["CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS", "CI"]) {
+  for (const key of [
+    "CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS",
+    "CI",
+    "TMPDIR",
+  ]) {
     const value = env[key];
     if (value !== undefined) childEnv[key] = value;
   }
@@ -1218,7 +1280,10 @@ export async function runBridge(port = resolveSessionPort()): Promise<void> {
           void shutdown();
         })
       : undefined;
-  const server = createBridgeServer(bridgeClient, sessionName, idle);
+  const server = createBridgeServer(bridgeClient, sessionName, idle, () => {
+    logBridgeMessage("Shutdown requested over HTTP; shutting down");
+    void shutdown();
+  });
   server.on("error", (error: NodeJS.ErrnoException) => {
     handleBridgeServerError(error, port);
   });

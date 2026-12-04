@@ -120,3 +120,15 @@ export function resolveSessionPidFile(
 ): string {
   return join(resolveSessionStateDir(name), "bridge.pid");
 }
+
+/**
+ * Bridge log path for a session, under its state directory. The CLI points the
+ * detached bridge's stdout and stderr here, so the startup errors of the
+ * bridge, chrome-devtools-mcp, and the Chrome launch it reports survive the
+ * short-lived CLI process.
+ */
+export function resolveSessionBridgeLogFile(
+  name: string = resolveSessionName(),
+): string {
+  return join(resolveSessionStateDir(name), "bridge.log");
+}

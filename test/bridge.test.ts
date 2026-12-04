@@ -44,6 +44,7 @@ import {
 import { pathToFileURL } from "node:url";
 import { AMBIENT_REQUEST_HEADER } from "../src/bridge-script.js";
 import type { IdleTracker } from "../src/idle.js";
+import { puppeteerPlatform } from "../src/sandbox.js";
 import {
   clearSelectedPageId,
   getSelectedPageId,
@@ -167,52 +168,34 @@ describe("resolveBridgeScript", () => {
 });
 
 describe("buildTransportArgs", () => {
+  const ENV_KEYS = [
+    "CHROME_DEVTOOLS_AXI_HEADED",
+    "CHROME_DEVTOOLS_AXI_CHROME_ARGS",
+    "CHROME_DEVTOOLS_AXI_BROWSER_URL",
+    "CHROME_DEVTOOLS_AXI_USER_DATA_DIR",
+    "CHROME_DEVTOOLS_AXI_AUTO_CONNECT",
+    "CHROME_DEVTOOLS_AXI_WS_HEADERS",
+    "CHROME_DEVTOOLS_AXI_CHANNEL",
+    "CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH",
+    "CHROME_DEVTOOLS_AXI_SANDBOX",
+    "PUPPETEER_CACHE_DIR",
+  ];
   const savedEnv: Record<string, string | undefined> = {};
 
   beforeEach(() => {
-    savedEnv.CHROME_DEVTOOLS_AXI_HEADED =
-      process.env.CHROME_DEVTOOLS_AXI_HEADED;
-    savedEnv.CHROME_DEVTOOLS_AXI_CHROME_ARGS =
-      process.env.CHROME_DEVTOOLS_AXI_CHROME_ARGS;
-    savedEnv.CHROME_DEVTOOLS_AXI_BROWSER_URL =
-      process.env.CHROME_DEVTOOLS_AXI_BROWSER_URL;
-    savedEnv.CHROME_DEVTOOLS_AXI_USER_DATA_DIR =
-      process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR;
-    savedEnv.CHROME_DEVTOOLS_AXI_AUTO_CONNECT =
-      process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT;
-    savedEnv.CHROME_DEVTOOLS_AXI_WS_HEADERS =
-      process.env.CHROME_DEVTOOLS_AXI_WS_HEADERS;
-    savedEnv.CHROME_DEVTOOLS_AXI_CHANNEL =
-      process.env.CHROME_DEVTOOLS_AXI_CHANNEL;
-    savedEnv.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH =
-      process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH;
-    delete process.env.CHROME_DEVTOOLS_AXI_HEADED;
-    delete process.env.CHROME_DEVTOOLS_AXI_CHROME_ARGS;
-    delete process.env.CHROME_DEVTOOLS_AXI_BROWSER_URL;
-    delete process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR;
-    delete process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT;
-    delete process.env.CHROME_DEVTOOLS_AXI_WS_HEADERS;
-    delete process.env.CHROME_DEVTOOLS_AXI_CHANNEL;
-    delete process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH;
+    for (const key of ENV_KEYS) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
   });
 
   afterEach(() => {
-    process.env.CHROME_DEVTOOLS_AXI_HEADED =
-      savedEnv.CHROME_DEVTOOLS_AXI_HEADED;
-    process.env.CHROME_DEVTOOLS_AXI_CHROME_ARGS =
-      savedEnv.CHROME_DEVTOOLS_AXI_CHROME_ARGS;
-    process.env.CHROME_DEVTOOLS_AXI_BROWSER_URL =
-      savedEnv.CHROME_DEVTOOLS_AXI_BROWSER_URL;
-    process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR =
-      savedEnv.CHROME_DEVTOOLS_AXI_USER_DATA_DIR;
-    process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT =
-      savedEnv.CHROME_DEVTOOLS_AXI_AUTO_CONNECT;
-    process.env.CHROME_DEVTOOLS_AXI_WS_HEADERS =
-      savedEnv.CHROME_DEVTOOLS_AXI_WS_HEADERS;
-    process.env.CHROME_DEVTOOLS_AXI_CHANNEL =
-      savedEnv.CHROME_DEVTOOLS_AXI_CHANNEL;
-    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH =
-      savedEnv.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH;
+    // Assigning `undefined` to process.env stores the string "undefined", so
+    // unset keys are deleted rather than restored.
+    for (const key of ENV_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
   });
 
   it("defaults to headless and isolated", () => {
@@ -527,6 +510,106 @@ describe("buildTransportArgs", () => {
     expect(args).toContain("--browserUrl=http://127.0.0.1:9222");
     expect(args.some((a) => a.startsWith("--wsHeaders="))).toBe(false);
   });
+
+  describe("sandbox mode", () => {
+    let cacheDir: string;
+    let shell: string;
+    const sandboxFlags = [
+      "--chrome-arg=--single-process",
+      "--chrome-arg=--no-sandbox",
+      "--chrome-arg=--disable-crash-reporter",
+    ];
+
+    beforeEach(() => {
+      cacheDir = mkdtempSync(join(tmpdir(), "axi-sandbox-cache-"));
+      const platform = puppeteerPlatform();
+      const binary =
+        process.platform === "win32"
+          ? "chrome-headless-shell.exe"
+          : "chrome-headless-shell";
+      const shellDir = join(
+        cacheDir,
+        "chrome-headless-shell",
+        `${platform}-157.0.8103.78`,
+        "chrome-headless-shell-test",
+      );
+      mkdirSync(shellDir, { recursive: true });
+      shell = join(shellDir, binary);
+      writeFileSync(shell, "");
+      process.env.PUPPETEER_CACHE_DIR = cacheDir;
+      process.env.CHROME_DEVTOOLS_AXI_SANDBOX = "1";
+    });
+
+    afterEach(() => {
+      rmSync(cacheDir, { recursive: true, force: true });
+    });
+
+    it("launches the cached chrome-headless-shell with the sandbox flags", () => {
+      expect(buildTransportArgs()).toEqual([
+        "-y",
+        "chrome-devtools-mcp@latest",
+        "--isolated",
+        "--headless",
+        "--chrome-arg=--use-mock-keychain",
+        "--chrome-arg=--password-store=basic",
+        ...sandboxFlags,
+        `--executablePath=${shell}`,
+      ]);
+    });
+
+    it("lets an explicit CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH win", () => {
+      process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH = "/opt/chrome";
+      const args = buildTransportArgs();
+      expect(args).toContain("--executablePath=/opt/chrome");
+      expect(args).not.toContain(`--executablePath=${shell}`);
+      expect(args).toEqual(expect.arrayContaining(sandboxFlags));
+    });
+
+    it("lets an explicit CHROME_DEVTOOLS_AXI_CHANNEL win over the detected binary", () => {
+      process.env.CHROME_DEVTOOLS_AXI_CHANNEL = "beta";
+      const args = buildTransportArgs();
+      expect(args).toContain("--channel=beta");
+      expect(args.some((a) => a.startsWith("--executablePath="))).toBe(false);
+    });
+
+    it("lets explicit CHROME_DEVTOOLS_AXI_CHROME_ARGS replace the sandbox flags", () => {
+      process.env.CHROME_DEVTOOLS_AXI_CHROME_ARGS = "--no-sandbox --foo";
+      const args = buildTransportArgs();
+      expect(args).not.toContain("--chrome-arg=--single-process");
+      expect(args).not.toContain("--chrome-arg=--disable-crash-reporter");
+      expect(args.filter((a) => a === "--chrome-arg=--no-sandbox")).toEqual([
+        "--chrome-arg=--no-sandbox",
+      ]);
+      expect(args).toContain("--chrome-arg=--foo");
+      expect(args).toContain(`--executablePath=${shell}`);
+    });
+
+    it("applies in USER_DATA_DIR launch mode", () => {
+      process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR = "/tmp/profile";
+      const args = buildTransportArgs();
+      expect(args).toContain("--userDataDir=/tmp/profile");
+      expect(args).toEqual(expect.arrayContaining(sandboxFlags));
+      expect(args).toContain(`--executablePath=${shell}`);
+    });
+
+    it.each([
+      ["CHROME_DEVTOOLS_AXI_BROWSER_URL", "http://127.0.0.1:9222"],
+      ["CHROME_DEVTOOLS_AXI_AUTO_CONNECT", "1"],
+    ])("leaves attach mode %s untouched", (key, value) => {
+      process.env[key] = value;
+      rmSync(cacheDir, { recursive: true, force: true });
+      const args = buildTransportArgs();
+      expect(args.some((a) => a.startsWith("--chrome-arg="))).toBe(false);
+      expect(args.some((a) => a.startsWith("--executablePath="))).toBe(false);
+    });
+
+    it("fails loud when no chrome-headless-shell is cached", () => {
+      rmSync(cacheDir, { recursive: true, force: true });
+      expect(() => buildTransportArgs()).toThrow(
+        /CHROME_DEVTOOLS_AXI_SANDBOX=1 found no chrome-headless-shell/,
+      );
+    });
+  });
 });
 
 describe("resolveTransportSpec", () => {
@@ -547,6 +630,9 @@ describe("resolveTransportSpec", () => {
       process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR;
     savedEnv.CHROME_DEVTOOLS_AXI_AUTO_CONNECT =
       process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT;
+    savedEnv.CHROME_DEVTOOLS_AXI_SANDBOX =
+      process.env.CHROME_DEVTOOLS_AXI_SANDBOX;
+    delete process.env.CHROME_DEVTOOLS_AXI_SANDBOX;
     delete process.env.CHROME_DEVTOOLS_AXI_MCP_PATH;
     delete process.env.CHROME_DEVTOOLS_AXI_MCP_SERVER_URL;
     delete process.env.CHROME_DEVTOOLS_AXI_WS_HEADERS;
@@ -1496,6 +1582,46 @@ describe("handleBridgeRequest /health", () => {
     expect(body.status).toBe("error");
     expect(body.error).toContain("CDP target unreachable");
     expect(body.reason).toContain("Target closed");
+  });
+
+  it("reports a failed deep probe's reason to onProbeFailure", async () => {
+    const client: BridgeClient = {
+      listTools: async () => ({ tools: [] }),
+      callTool: async () => {
+        throw new Error(
+          "Browser was not found at the configured executablePath",
+        );
+      },
+      close: async () => {},
+    };
+    const reasons: string[] = [];
+
+    await handleBridgeRequest(
+      client,
+      makeRequest("GET", "/health?deep=1"),
+      makeResponse().res,
+      undefined,
+      undefined,
+      undefined,
+      { onProbeFailure: (reason) => reasons.push(reason) },
+    );
+
+    expect(reasons).toEqual([
+      "Browser was not found at the configured executablePath",
+    ]);
+  });
+
+  it("does not serve POST /shutdown without an onShutdown hook", async () => {
+    const client: BridgeClient = {
+      listTools: async () => ({ tools: [] }),
+      callTool: async () => ({ content: [] }),
+      close: async () => {},
+    };
+    const { res, captured } = makeResponse();
+
+    await handleBridgeRequest(client, makeRequest("POST", "/shutdown"), res);
+
+    expect(captured.statusCode).toBe(404);
   });
 
   it("returns 503 from /health?deep=1 when list_pages reports an MCP tool error", async () => {
@@ -2517,6 +2643,75 @@ describe("createBridgeServer", () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  const listen = async (server: ReturnType<typeof createBridgeServer>) => {
+    await new Promise<void>((ready) => {
+      server.listen(0, "127.0.0.1", ready);
+    });
+    return (server.address() as AddressInfo).port;
+  };
+  const closeServer = (server: ReturnType<typeof createBridgeServer>) =>
+    new Promise<void>((closed) => {
+      server.close(() => closed());
+    });
+  const healthyClient: BridgeClient = {
+    listTools: async () => ({ tools: [] }),
+    callTool: async () => ({ content: [] }),
+    close: async () => {},
+  };
+
+  it("answers POST /shutdown and then calls onShutdown", async () => {
+    const onShutdown = vi.fn();
+    const server = createBridgeServer(
+      healthyClient,
+      "worker-1",
+      undefined,
+      onShutdown,
+    );
+    try {
+      const port = await listen(server);
+      const response = await fetch(`http://127.0.0.1:${port}/shutdown`, {
+        method: "POST",
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ status: "ok" });
+      await vi.waitFor(() => expect(onShutdown).toHaveBeenCalledTimes(1));
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  it("logs each distinct deep-probe failure reason once", async () => {
+    let reason = "Browser was not found";
+    const client: BridgeClient = {
+      ...healthyClient,
+      callTool: async () => {
+        throw new Error(reason);
+      },
+    };
+    const stderr = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    const server = createBridgeServer(client, "worker-1");
+    try {
+      const port = await listen(server);
+      const probe = () => fetch(`http://127.0.0.1:${port}/health?deep=1`);
+      await probe();
+      await probe();
+      reason = "Target closed";
+      await probe();
+      const logged = stderr.mock.calls
+        .map(([chunk]) => String(chunk))
+        .filter((line) => line.includes("Deep health probe failed"));
+      expect(logged).toEqual([
+        "[chrome-devtools-axi] Deep health probe failed: Browser was not found\n",
+        "[chrome-devtools-axi] Deep health probe failed: Target closed\n",
+      ]);
+    } finally {
+      stderr.mockRestore();
+      await closeServer(server);
+    }
+  });
 });
 
 describe("idle activity", () => {
@@ -2597,7 +2792,7 @@ describe("idle activity", () => {
 });
 
 describe("buildMcpChildEnv", () => {
-  it.each(["CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS", "CI"])(
+  it.each(["CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS", "CI", "TMPDIR"])(
     "forwards %s without unrelated variables",
     (key) => {
       const env = buildMcpChildEnv({

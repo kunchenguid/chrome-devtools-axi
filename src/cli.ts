@@ -90,6 +90,13 @@ environment:
   CHROME_DEVTOOLS_AXI_CHROME_ARGS   Whitespace-separated Chrome flags forwarded to the browser
                                     (no shell-style quoting; flags with spaces are not supported)
                                     e.g. "--enable-gpu --ignore-gpu-blocklist"
+  CHROME_DEVTOOLS_AXI_SANDBOX       Set to 1 inside a locked-down process sandbox (e.g. an
+                                    org-managed Claude Code on macOS). Launch modes only: runs
+                                    the newest chrome-headless-shell from the Puppeteer cache
+                                    with --single-process --no-sandbox --disable-crash-reporter.
+                                    EXECUTABLE_PATH or CHANNEL replaces the binary; CHROME_ARGS
+                                    replaces the flags. Install the browser with:
+                                      npx @puppeteer/browsers install chrome-headless-shell@stable --path ~/.cache/puppeteer
   CHROME_DEVTOOLS_AXI_PORT          Bridge server port (default: 9224)
   CHROME_DEVTOOLS_AXI_SESSION       Named session for concurrent isolation. Each session name gets
                                     its own bridge process, port (auto-derived from the name, or set

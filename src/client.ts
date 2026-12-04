@@ -3,7 +3,13 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync, existsSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+} from "node:fs";
 import { request } from "node:http";
 import { dirname } from "node:path";
 import { AxiError } from "axi-sdk-js";
@@ -21,6 +27,7 @@ import {
   rememberToolRouting,
 } from "./selected-page.js";
 import {
+  resolveSessionBridgeLogFile,
   resolveSessionName,
   resolveSessionPidFile,
   resolveSessionPort,
@@ -86,13 +93,23 @@ function readPidFile(
   }
 }
 
-function isProcessAlive(pid: number): boolean {
+/**
+ * Whether `pid` exists. EPERM means it exists but this process may not signal
+ * it - the norm inside a process sandbox (macOS Seatbelt), where a command may
+ * signal only processes it started, so a bridge an earlier command spawned
+ * answers EPERM, not ESRCH.
+ */
+export function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return isSignalDenied(error);
   }
+}
+
+function isSignalDenied(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "EPERM";
 }
 
 function httpGet(
@@ -287,7 +304,7 @@ function isBridgeProcess(pid: number): boolean {
  */
 export async function terminateBridgeProcess(
   pid: number,
-  opts: { killProcessGroup?: boolean } = {},
+  opts: { killProcessGroup?: boolean; port?: number } = {},
 ): Promise<void> {
   if (!isProcessAlive(pid)) return;
   const killProcessGroup = opts.killProcessGroup === true;
@@ -296,7 +313,16 @@ export async function terminateBridgeProcess(
   // process group on `exit`).
   try {
     process.kill(pid, "SIGTERM");
-  } catch {
+  } catch (error) {
+    // A sandboxed command cannot signal a bridge an earlier command spawned
+    // (see isProcessAlive); ask the bridge to stop itself over HTTP instead.
+    if (
+      isSignalDenied(error) &&
+      opts.port !== undefined &&
+      (await requestBridgeShutdown(opts.port))
+    ) {
+      await waitForProcessExit(pid, 3000);
+    }
     return;
   }
 
@@ -333,6 +359,20 @@ export async function terminateBridgeProcess(
 }
 
 /**
+ * Best-effort `POST /shutdown`. False when nothing accepted it: the port is
+ * closed, held by an older bridge without the endpoint, or the pid was reused
+ * by an unrelated process.
+ */
+async function requestBridgeShutdown(port: number): Promise<boolean> {
+  try {
+    await httpPost(port, "/shutdown", {}, HEALTH_TIMEOUT_MS);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Minimal view of the spawned bridge process that {@link ensureBridge} needs:
  * an `exit` notification so a bridge that dies before reporting healthy can be
  * detected. The default {@link spawnBridgeProcess} returns a `ChildProcess`
@@ -346,8 +386,25 @@ export interface SpawnedBridge {
 }
 
 /**
+ * Open (truncating) the session's bridge log for the bridge to inherit as its
+ * stdout and stderr, so each spawn's log holds only that bridge's output.
+ * Best-effort: an unwritable state directory returns null and the bridge
+ * starts with its output discarded rather than not at all.
+ */
+export function openBridgeLog(logFile: string): number | null {
+  try {
+    mkdirSync(dirname(logFile), { recursive: true });
+    return openSync(logFile, "w");
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Spawn the detached bridge process. Prefers the sibling `.ts` (dev mode, run
  * via tsx) and falls back to the built `.js`, so dev and dist behave the same.
+ * Its stdout and stderr go to {@link resolveSessionBridgeLogFile}, which the
+ * `BRIDGE_NOT_READY` help points to.
  */
 function spawnBridgeProcess(port: number, sessionName: string): SpawnedBridge {
   const bridgeScript = resolveBridgeScript(import.meta.dirname);
@@ -355,22 +412,34 @@ function spawnBridgeProcess(port: number, sessionName: string): SpawnedBridge {
     ? bridgeScript.replace(/\.js$/, ".ts")
     : bridgeScript;
   const runner = script.endsWith(".ts") ? "tsx" : "node";
+  const logFd = openBridgeLog(resolveSessionBridgeLogFile(sessionName));
+  const output = logFd ?? "ignore";
 
-  const child = spawn(
-    runner === "tsx" ? "npx" : "node",
-    runner === "tsx" ? ["tsx", script] : [script],
-    {
-      stdio: "ignore",
-      env: {
-        ...process.env,
-        CHROME_DEVTOOLS_AXI_PORT: String(port),
-        CHROME_DEVTOOLS_AXI_SESSION: sessionName,
+  try {
+    const child = spawn(
+      runner === "tsx" ? "npx" : "node",
+      runner === "tsx" ? ["tsx", script] : [script],
+      {
+        stdio: ["ignore", output, output],
+        env: {
+          ...process.env,
+          CHROME_DEVTOOLS_AXI_PORT: String(port),
+          CHROME_DEVTOOLS_AXI_SESSION: sessionName,
+        },
+        detached: true,
       },
-      detached: true,
-    },
-  );
-  child.unref();
-  return child;
+    );
+    child.unref();
+    return child;
+  } finally {
+    // The child holds its own copy of the descriptor.
+    if (logFd !== null) closeSync(logFd);
+  }
+}
+
+/** `BRIDGE_NOT_READY` help line naming the session's bridge log. */
+export function bridgeLogSuggestion(sessionName: string): string {
+  return `See the bridge log for the startup error from the bridge, chrome-devtools-mcp, or the Chrome launch: ${resolveSessionBridgeLogFile(sessionName)}`;
 }
 type SharedMcpMode = "direct" | "proxy" | null;
 
@@ -429,14 +498,14 @@ export function buildBridgeEarlyExitError(
   }
   const sharedMcpMode = resolveSharedMcpMode();
   if (sharedMcpMode) {
-    return new CdpError(
-      message,
-      "BRIDGE_NOT_READY",
-      sharedMcpSuggestions(sharedMcpMode),
-    );
+    return new CdpError(message, "BRIDGE_NOT_READY", [
+      bridgeLogSuggestion(sessionName),
+      ...sharedMcpSuggestions(sharedMcpMode),
+    ]);
   }
 
   const suggestions = [
+    bridgeLogSuggestion(sessionName),
     "Check that chrome-devtools-mcp can start: npx chrome-devtools-mcp@latest --help",
   ];
   if (process.env.CHROME_DEVTOOLS_AXI_MCP_PATH?.trim()) {
@@ -496,6 +565,7 @@ export async function ensureBridge(
     }
     await terminateBridgeProcess(pidInfo.pid, {
       killProcessGroup: isBridgeProcess(pidInfo.pid),
+      port: pidInfo.port,
     });
   }
 
@@ -511,7 +581,7 @@ export async function ensureBridge(
 
   // If the freshly spawned bridge dies before it reports healthy - an EADDRINUSE
   // port collision with another session, or a startup failure (npx/MCP launch,
-  // Chrome), whose stderr is lost to `stdio: "ignore"` - fail fast
+  // Chrome), whose stderr lands in the session's bridge log - fail fast
   // instead of polling the full readiness deadline and reporting a generic
   // timeout. The exit code attributes the cause (see buildBridgeEarlyExitError).
   let childExited = false;
@@ -568,11 +638,13 @@ export async function ensureBridge(
   if (sawShallowReady) {
     const suggestions = sharedMcpMode
       ? [
+          bridgeLogSuggestion(sessionName),
           ...sharedMcpSuggestions(sharedMcpMode),
           "The shared MCP service may be reachable while its attached Chrome target is unavailable.",
         ]
       : [
-          "The Chrome/Electron instance the bridge was attached to may have exited.",
+          bridgeLogSuggestion(sessionName),
+          "The Chrome/Electron instance the bridge launched or attached to failed to start or has exited.",
           "Verify the target is still listening on its remote-debugging port, then re-run the command.",
           "If the target was restarted, the bridge has already been recycled — this run will succeed once the target is reachable.",
         ];
@@ -583,14 +655,14 @@ export async function ensureBridge(
     );
   }
 
-  const suggestions =
-    sharedMcpMode === "direct"
-      ? sharedMcpSuggestions("direct")
-      : sharedMcpMode === "proxy"
-        ? sharedMcpSuggestions("proxy")
-        : [
-            "Check that chrome-devtools-mcp is installed: npx chrome-devtools-mcp@latest --help",
-          ];
+  const suggestions = [
+    bridgeLogSuggestion(sessionName),
+    ...(sharedMcpMode
+      ? sharedMcpSuggestions(sharedMcpMode)
+      : [
+          "Check that chrome-devtools-mcp is installed: npx chrome-devtools-mcp@latest --help",
+        ]),
+  ];
   if (!sharedMcpMode && !process.env.CHROME_DEVTOOLS_AXI_MCP_PATH?.trim()) {
     suggestions.push(
       "If `npx -y chrome-devtools-mcp@latest` is slow on this machine, install mcp globally and set:",
@@ -959,7 +1031,18 @@ export async function stopBridge(): Promise<boolean> {
   if (!isProcessAlive(pidInfo.pid)) return false;
   await terminateBridgeProcess(pidInfo.pid, {
     killProcessGroup: isBridgeProcess(pidInfo.pid),
+    port: pidInfo.port,
   });
+  if (isProcessAlive(pidInfo.pid)) {
+    throw new CdpError(
+      `Bridge process ${pidInfo.pid} is still running`,
+      "BRIDGE_NOT_READY",
+      [
+        "This process may not signal it (for example inside a sandbox that limits signals to processes the same command started), and it did not stop on request.",
+        `Stop it from an unrestricted shell: kill ${pidInfo.pid}`,
+      ],
+    );
+  }
   clearSelectedPageId();
   return true;
 }

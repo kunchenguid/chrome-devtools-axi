@@ -5,6 +5,7 @@ import {
   DEFAULT_BASE_PORT,
   DEFAULT_SESSION_NAME,
   defaultPortForSession,
+  resolveSessionBridgeLogFile,
   resolveSessionName,
   resolveSessionPidFile,
   resolveSessionPort,
@@ -178,5 +179,16 @@ describe("session paths reject an unsafe CHROME_DEVTOOLS_AXI_SESSION", () => {
     expect(() => resolveSessionStateDir()).toThrow(/Invalid/);
     expect(() => resolveSessionPidFile()).toThrow(/Invalid/);
     expect(() => resolveSessionPort()).toThrow(/Invalid/);
+  });
+});
+
+describe("resolveSessionBridgeLogFile", () => {
+  it("keeps the bridge log next to the session's PID file", () => {
+    expect(resolveSessionBridgeLogFile(DEFAULT_SESSION_NAME)).toBe(
+      join(STATE_DIR, "bridge.log"),
+    );
+    expect(resolveSessionBridgeLogFile("worker-1")).toBe(
+      join(STATE_DIR, "sessions", "worker-1", "bridge.log"),
+    );
   });
 });

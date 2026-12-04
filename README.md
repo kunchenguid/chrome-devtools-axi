@@ -155,7 +155,7 @@ In URL-only shared mode, the bridge uses Streamable HTTP directly instead:
 ```
 
 - **Persistent bridge** — a detached process keeps the selected MCP session alive across commands, so Chrome doesn't restart every invocation
-- **Auto-lifecycle** — the bridge starts on first command, writes a PID file to `~/.chrome-devtools-axi/bridge.pid`, and is reused only after a deep health check (`/health?deep=1`, one CDP `list_pages`). A bridge whose browser has died is terminated and respawned. Startup waits until `CHROME_DEVTOOLS_AXI_BRIDGE_TIMEOUT_MS` (default 30s). On stop, the bridge kills its process group; teardown escalates SIGTERM to SIGKILL, and only when `ps` confirms that PID is a bridge, so stdio-launched chrome-devtools-mcp and Chrome children are reaped. A bridge also shuts itself down when its stdio chrome-devtools-mcp process exits, since it can serve nothing without it. Otherwise it runs until `stop` unless you opt into an [idle timeout](#idle-timeout).
+- **Auto-lifecycle** — the bridge starts on first command, writes a PID file to `~/.chrome-devtools-axi/bridge.pid`, logs its output (and chrome-devtools-mcp's) to `~/.chrome-devtools-axi/bridge.log`, and is reused only after a deep health check (`/health?deep=1`, one CDP `list_pages`). A bridge whose browser has died is terminated and respawned. Startup waits until `CHROME_DEVTOOLS_AXI_BRIDGE_TIMEOUT_MS` (default 30s). On stop, the bridge kills its process group; teardown escalates SIGTERM to SIGKILL, and only when `ps` confirms that PID is a bridge, so stdio-launched chrome-devtools-mcp and Chrome children are reaped. A bridge also shuts itself down when its stdio chrome-devtools-mcp process exits, since it can serve nothing without it. Otherwise it runs until `stop` unless you opt into an [idle timeout](#idle-timeout).
 - **Snapshot parsing** — accessibility tree snapshots are extracted and analyzed for interactive elements (`uid=` refs)
 - **TOON encoding** — structured metadata uses [TOON format](https://www.npmjs.com/package/@toon-format/toon) for compact, token-efficient output
 
@@ -485,10 +485,40 @@ Rely on the per-session default ports instead, or set `CHROME_DEVTOOLS_AXI_PORT`
 
 State is stored in `~/.chrome-devtools-axi/` (named sessions nest under `sessions/<name>/`):
 
-| File                  | Purpose                               |
-| --------------------- | ------------------------------------- |
-| `bridge.pid`          | PID and port of the running bridge    |
-| `snapshot-generation` | Counter used to detect stale uid refs |
+| File                  | Purpose                                                                                   |
+| --------------------- | ----------------------------------------------------------------------------------------- |
+| `bridge.pid`          | PID and port of the running bridge                                                        |
+| `bridge.log`          | Output of the most recently started bridge, chrome-devtools-mcp, and Chrome launch errors |
+| `snapshot-generation` | Counter used to detect stale uid refs                                                     |
+
+When a command fails with `BRIDGE_NOT_READY`, its help names the session's `bridge.log`; the log holds the startup error, such as a missing browser binary.
+
+### Running inside a sandbox
+
+A locked-down process sandbox, such as the macOS Seatbelt profile an org-managed Claude Code applies to each shell command, denies Chrome's normal multi-process startup: the browser's `bootstrap_check_in` for its Mach port rendezvous server fails with "Permission denied".
+Set one variable to use a launch setup that works there:
+
+```sh
+npx @puppeteer/browsers install chrome-headless-shell@stable --path ~/.cache/puppeteer
+npm install -g chrome-devtools-mcp
+export CHROME_DEVTOOLS_AXI_SANDBOX=1
+```
+
+In the launch modes (the default `--isolated` mode and `CHROME_DEVTOOLS_AXI_USER_DATA_DIR`), sandbox mode launches the newest `chrome-headless-shell` in the Puppeteer cache (`PUPPETEER_CACHE_DIR`, default `~/.cache/puppeteer`) with `--single-process --no-sandbox --disable-crash-reporter`.
+If none is installed, the bridge fails with the install command in `bridge.log`.
+Explicit settings win: `CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH` or `CHROME_DEVTOOLS_AXI_CHANNEL` replaces the detected binary, and `CHROME_DEVTOOLS_AXI_CHROME_ARGS` replaces the sandbox flags (repeat any you still need).
+The attach modes are unaffected.
+Install chrome-devtools-mcp locally as shown: AXI already prefers a `chrome-devtools-mcp` on `PATH` or a global install over `npx -y chrome-devtools-mcp@latest`, whose download can outlast the bridge's startup deadline inside a sandbox.
+
+The sandbox itself must still allow what the browser needs; AXI cannot change that from inside it.
+In Claude Code sandbox settings, allow:
+
+- writes to your user temp directory (`getconf DARWIN_USER_TEMP_DIR` on macOS, which is also `$TMPDIR`), where Chrome keeps its throwaway profile,
+- Unix sockets in that same directory,
+- writes to `~/.chrome-devtools-axi/`, where the bridge keeps its PID file, log, and session state.
+
+A sandboxed command can usually signal only processes it started itself, so the CLI cannot signal a bridge an earlier command spawned.
+AXI treats such a bridge as running, and `stop` asks it to shut down over its local HTTP endpoint instead.
 
 ### Navigation timeout
 

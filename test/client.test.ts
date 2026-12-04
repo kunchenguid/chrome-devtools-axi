@@ -1,9 +1,10 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
 import { AddressInfo } from "node:net";
 import {
+  closeSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -22,6 +23,7 @@ import {
 import { AMBIENT_REQUEST_HEADER } from "../src/bridge-script.js";
 import { setSelectedPageId } from "../src/selected-page.js";
 import {
+  bridgeLogSuggestion,
   buildBridgeEarlyExitError,
   callTool,
   CdpError,
@@ -29,14 +31,19 @@ import {
   collectRootDirs,
   ensureBridge,
   getSessionSnapshotIfRunning,
+  isProcessAlive,
   mapErrorMessage,
+  openBridgeLog,
   resolveBridgeTimeoutMs,
   type SpawnedBridge,
   stopBridge,
   terminateBridgeProcess,
   waitForProcessExit,
 } from "../src/client.js";
-import { resolveSessionPidFile } from "../src/sessions.js";
+import {
+  resolveSessionBridgeLogFile,
+  resolveSessionPidFile,
+} from "../src/sessions.js";
 
 describe("CdpError", () => {
   it("uses the shared axi-sdk-js error contract", () => {
@@ -393,6 +400,71 @@ describe("buildBridgeEarlyExitError", () => {
     const err = buildBridgeEarlyExitError("worker-2", 9231, null, "SIGKILL");
 
     expect(err.message).toContain("was killed by SIGKILL");
+  });
+
+  it.each([
+    ["local", undefined, undefined],
+    ["direct shared", "http://127.0.0.1:9333/mcp", undefined],
+    ["proxy shared", "http://127.0.0.1:9333/mcp", "/opt/mcp.js"],
+  ])(
+    "points a %s startup failure at the session's bridge log first",
+    (_mode, serverUrl, mcpPath) => {
+      if (serverUrl) process.env.CHROME_DEVTOOLS_AXI_MCP_SERVER_URL = serverUrl;
+      else delete process.env.CHROME_DEVTOOLS_AXI_MCP_SERVER_URL;
+      if (mcpPath) process.env.CHROME_DEVTOOLS_AXI_MCP_PATH = mcpPath;
+      else delete process.env.CHROME_DEVTOOLS_AXI_MCP_PATH;
+
+      const err = buildBridgeEarlyExitError("worker-2", 9231, 1, null);
+
+      expect(err.suggestions[0]).toBe(bridgeLogSuggestion("worker-2"));
+      expect(err.suggestions[0]).toContain(
+        resolveSessionBridgeLogFile("worker-2"),
+      );
+    },
+  );
+});
+
+describe("openBridgeLog", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "axi-bridge-log-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("creates the state directory and truncates the previous spawn's log", () => {
+    const logFile = join(dir, "sessions", "worker-1", "bridge.log");
+    const first = openBridgeLog(logFile);
+    expect(first).not.toBeNull();
+    writeFileSync(first as number, "old bridge output\n");
+    closeSync(first as number);
+
+    const second = openBridgeLog(logFile);
+    expect(second).not.toBeNull();
+    closeSync(second as number);
+    expect(readFileSync(logFile, "utf-8")).toBe("");
+  });
+
+  it("returns null instead of throwing when the log cannot be opened", () => {
+    const blocker = join(dir, "not-a-dir");
+    writeFileSync(blocker, "");
+    expect(openBridgeLog(join(blocker, "bridge.log"))).toBeNull();
+  });
+
+  it("receives a spawned process's stdout and stderr", async () => {
+    const logFile = join(dir, "bridge.log");
+    const fd = openBridgeLog(logFile) as number;
+    const child = spawn(
+      process.execPath,
+      ["-e", "console.log('out'); console.error('Fatal: boom')"],
+      { stdio: ["ignore", fd, fd] },
+    );
+    closeSync(fd);
+    await new Promise((done) => child.on("exit", done));
+    expect(readFileSync(logFile, "utf-8")).toBe("out\nFatal: boom\n");
   });
 });
 
@@ -1549,5 +1621,127 @@ describe("collectRootDirs", () => {
         outputDirPath: 42,
       }),
     ).toEqual([process.cwd()]);
+  });
+});
+
+describe("bridges this process may not signal (process sandbox)", () => {
+  // Inside a macOS Seatbelt sandbox a command may signal only processes it
+  // started, so a bridge an earlier command spawned answers EPERM.
+  const FAKE_PID = 2_000_000_000;
+  const realKill = process.kill.bind(process);
+  let gone: boolean;
+  let home: string;
+  const saved: Record<string, string | undefined> = {};
+
+  const errno = (code: string) =>
+    Object.assign(new Error(code), { code }) as NodeJS.ErrnoException;
+
+  beforeEach(() => {
+    gone = false;
+    vi.spyOn(process, "kill").mockImplementation(((
+      pid: number,
+      signal?: string | number,
+    ) => {
+      if (Math.abs(pid) !== FAKE_PID) return realKill(pid, signal);
+      throw errno(gone ? "ESRCH" : "EPERM");
+    }) as typeof process.kill);
+    saved.HOME = process.env.HOME;
+    saved.CHROME_DEVTOOLS_AXI_SESSION = process.env.CHROME_DEVTOOLS_AXI_SESSION;
+    home = mkdtempSync(join(tmpdir(), "axi-sandboxed-bridge-"));
+    process.env.HOME = home;
+    process.env.CHROME_DEVTOOLS_AXI_SESSION = "sandboxed";
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  function writePid(port: number): void {
+    const pidFile = resolveSessionPidFile("sandboxed");
+    mkdirSync(dirname(pidFile), { recursive: true });
+    writeFileSync(pidFile, JSON.stringify({ pid: FAKE_PID, port }));
+  }
+
+  function startBridge(onShutdown: () => void): Promise<{
+    port: number;
+    shutdowns: number;
+    close: () => Promise<void>;
+  }> {
+    return new Promise((ready) => {
+      const state = { port: 0, shutdowns: 0, close: async () => {} };
+      const server = createServer((req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        if (req.method === "POST" && req.url === "/shutdown") {
+          state.shutdowns += 1;
+          res.end(JSON.stringify({ status: "ok" }), onShutdown);
+          return;
+        }
+        if (req.url?.startsWith("/health")) {
+          res.end(JSON.stringify({ status: "ok", session: "sandboxed" }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+      server.listen(0, "127.0.0.1", () => {
+        state.port = (server.address() as AddressInfo).port;
+        state.close = () =>
+          new Promise<void>((closed) => server.close(() => closed()));
+        ready(state);
+      });
+    });
+  }
+
+  it("isProcessAlive treats EPERM as a live process", () => {
+    expect(isProcessAlive(FAKE_PID)).toBe(true);
+    gone = true;
+    expect(isProcessAlive(FAKE_PID)).toBe(false);
+  });
+
+  it("ensureBridge reuses a healthy bridge it cannot signal instead of respawning", async () => {
+    const bridge = await startBridge(() => {});
+    try {
+      writePid(bridge.port);
+      const spawnBridge = vi.fn();
+      await expect(ensureBridge(spawnBridge)).resolves.toBe(bridge.port);
+      expect(spawnBridge).not.toHaveBeenCalled();
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("stopBridge asks a bridge it cannot signal to shut down over HTTP", async () => {
+    const bridge = await startBridge(() => {
+      gone = true;
+    });
+    try {
+      writePid(bridge.port);
+      await expect(stopBridge()).resolves.toBe(true);
+      expect(bridge.shutdowns).toBe(1);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("stopBridge fails loud when the bridge neither takes a signal nor stops on request", async () => {
+    const bridge = await startBridge(() => {});
+    const { port } = bridge;
+    await bridge.close();
+    writePid(port);
+
+    const error = await stopBridge().catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(CdpError);
+    expect((error as CdpError).message).toBe(
+      `Bridge process ${FAKE_PID} is still running`,
+    );
+    expect((error as CdpError).suggestions.join("\n")).toContain(
+      `kill ${FAKE_PID}`,
+    );
   });
 });
