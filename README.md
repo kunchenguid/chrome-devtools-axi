@@ -443,6 +443,8 @@ export CHROME_DEVTOOLS_AXI_CHANNEL=beta
 This selects which Chrome `--autoConnect` attaches to, and which one is launched in the default and `CHROME_DEVTOOLS_AXI_USER_DATA_DIR` modes.
 It is ignored when `CHROME_DEVTOOLS_AXI_BROWSER_URL` is set, since that connects to an explicit endpoint regardless of channel.
 
+With `CHROME_DEVTOOLS_AXI_AUTO_CONNECT=1`, `CHROME_DEVTOOLS_AXI_USER_DATA_DIR` names the profile directory whose `DevToolsActivePort` `--autoConnect` reads, for a Chrome whose profile is not in the default location (such as a Flatpak install) or a non-default profile. It attaches to that running Chrome rather than launching one.
+
 Launch a specific Chrome binary instead of the installed Chrome with `CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH` (chrome-devtools-mcp's `--executablePath`).
 The installer prints the executable path of the downloaded browser; set the variable to that printed path, which depends on your platform and the current stable version:
 
