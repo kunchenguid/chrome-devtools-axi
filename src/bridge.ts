@@ -702,6 +702,11 @@ export function buildTransportArgs(): string[] {
     // Chrome 144+ built-in remote debugging via chrome://inspect/#remote-debugging.
     // Connects to the user's running Chrome - no separate browser launched.
     args.push("--autoConnect");
+    if (userDataDir) {
+      // Tells --autoConnect which profile's DevToolsActivePort to read, e.g.
+      // a Flatpak Chrome or a non-default profile.
+      args.push(`--userDataDir=${userDataDir}`);
+    }
   } else if (browserUrl) {
     // Connect to an existing Chrome instance - skip --isolated and --headless
     // since the user manages the browser lifecycle externally.

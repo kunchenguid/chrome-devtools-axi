@@ -318,14 +318,28 @@ describe("buildTransportArgs", () => {
     expect(args).not.toContain("--headless");
   });
 
-  it("--autoConnect takes precedence over --browserUrl and --userDataDir", () => {
+  it("--autoConnect takes precedence over --browserUrl", () => {
     process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT = "1";
     process.env.CHROME_DEVTOOLS_AXI_BROWSER_URL = "http://127.0.0.1:9222";
-    process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR = "/path/to/.chrome-profile";
     const args = buildTransportArgs();
     expect(args).toContain("--autoConnect");
     expect(args).not.toContain("--browserUrl=http://127.0.0.1:9222");
-    expect(args).not.toContain("--userDataDir=/path/to/.chrome-profile");
+  });
+
+  it("passes --userDataDir alongside --autoConnect when USER_DATA_DIR is set", () => {
+    process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT = "1";
+    process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR = "/path/to/.chrome-profile";
+    const args = buildTransportArgs();
+    expect(args).toContain("--autoConnect");
+    expect(args).toContain("--userDataDir=/path/to/.chrome-profile");
+    expect(args).not.toContain("--isolated");
+    expect(args).not.toContain("--headless");
+  });
+
+  it("omits --userDataDir with --autoConnect when USER_DATA_DIR is unset", () => {
+    process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT = "1";
+    const args = buildTransportArgs();
+    expect(args.filter((a) => a.startsWith("--userDataDir"))).toEqual([]);
   });
 
   it("ignores AUTO_CONNECT when not set to '1'", () => {
