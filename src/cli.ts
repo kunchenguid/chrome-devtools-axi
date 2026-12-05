@@ -103,7 +103,9 @@ environment:
                                     e.g. "http://127.0.0.1:9222" or "wss://cluster.example/launch"
   CHROME_DEVTOOLS_AXI_WS_HEADERS    JSON headers for ws(s):// endpoints (only with BROWSER_URL=wss?://)
                                     e.g. '{"Authorization":"Bearer token"}'
-  CHROME_DEVTOOLS_AXI_USER_DATA_DIR Persistent Chrome profile directory (skips --isolated mode)
+  CHROME_DEVTOOLS_AXI_USER_DATA_DIR Persistent Chrome profile directory (skips --isolated mode).
+                                    With AUTO_CONNECT=1, selects the running Chrome profile to
+                                    attach to (e.g. Flatpak or non-default profile directories).
                                     e.g. "/path/to/.chrome-profile"
   CHROME_DEVTOOLS_AXI_MCP_PATH      Absolute path to a chrome-devtools-mcp script. When set
                                     without a shared URL, the bridge spawns 'node $MCP_PATH'
