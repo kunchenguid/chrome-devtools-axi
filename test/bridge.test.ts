@@ -42,7 +42,10 @@ import {
   type BridgeClient,
 } from "../src/bridge.js";
 import { pathToFileURL } from "node:url";
-import { AMBIENT_REQUEST_HEADER } from "../src/bridge-script.js";
+import {
+  AMBIENT_REQUEST_HEADER,
+  CHROME_DEVTOOLS_MCP_SPEC,
+} from "../src/bridge-script.js";
 import type { IdleTracker } from "../src/idle.js";
 import {
   clearSelectedPageId,
@@ -219,7 +222,7 @@ describe("buildTransportArgs", () => {
     const args = buildTransportArgs();
     expect(args).toEqual([
       "-y",
-      "chrome-devtools-mcp@latest",
+      CHROME_DEVTOOLS_MCP_SPEC,
       "--isolated",
       "--headless",
       "--chrome-arg=--use-mock-keychain",
@@ -232,7 +235,7 @@ describe("buildTransportArgs", () => {
     const args = buildTransportArgs();
     expect(args).toEqual([
       "-y",
-      "chrome-devtools-mcp@latest",
+      CHROME_DEVTOOLS_MCP_SPEC,
       "--isolated",
       "--chrome-arg=--use-mock-keychain",
       "--chrome-arg=--password-store=basic",
@@ -587,7 +590,7 @@ describe("resolveTransportSpec", () => {
     const spec = resolveTransportSpec(probe);
     expect(spec.command).toBe("npx");
     expect(spec.args[0]).toBe("-y");
-    expect(spec.args[1]).toBe("chrome-devtools-mcp@latest");
+    expect(spec.args[1]).toBe(CHROME_DEVTOOLS_MCP_SPEC);
     // Default mcp args follow
     expect(spec.args).toContain("--isolated");
     expect(spec.args).toContain("--headless");
@@ -599,9 +602,9 @@ describe("resolveTransportSpec", () => {
     const spec = resolveTransportSpec();
     expect(spec.command).toBe(process.execPath);
     expect(spec.args[0]).toBe("/opt/mcp/build/src/bin/chrome-devtools-mcp.js");
-    // Strips the npx-only `-y, chrome-devtools-mcp@latest` prefix
+    // Strips the npx-only `-y, CHROME_DEVTOOLS_MCP_SPEC` prefix
     expect(spec.args).not.toContain("-y");
-    expect(spec.args).not.toContain("chrome-devtools-mcp@latest");
+    expect(spec.args).not.toContain(CHROME_DEVTOOLS_MCP_SPEC);
     // Preserves the mcp-specific args
     expect(spec.args).toContain("--isolated");
     expect(spec.args).toContain("--headless");
@@ -726,7 +729,7 @@ describe("resolveTransportSpec", () => {
       "/usr/lib/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js",
     );
     expect(spec.args).not.toContain("-y");
-    expect(spec.args).not.toContain("chrome-devtools-mcp@latest");
+    expect(spec.args).not.toContain(CHROME_DEVTOOLS_MCP_SPEC);
     expect(spec.args).toContain("--isolated");
     expect(probe.findOnPath).toHaveBeenCalledWith("chrome-devtools-mcp");
     expect(probe.findOnPath.mock.invocationCallOrder[0]).toBeLessThan(
@@ -807,10 +810,7 @@ process.stdout.write(JSON.stringify(resolveTransportSpec()));`,
         const spec = resolveWithPath(dir, "win32");
 
         expect(spec.command).toBe("npx");
-        expect(spec.args.slice(0, 2)).toEqual([
-          "-y",
-          "chrome-devtools-mcp@latest",
-        ]);
+        expect(spec.args.slice(0, 2)).toEqual(["-y", CHROME_DEVTOOLS_MCP_SPEC]);
       },
     );
 
@@ -837,7 +837,7 @@ process.stdout.write(JSON.stringify(resolveTransportSpec()));`,
 
         expect(spec.command).toBe(executable);
         expect(spec.args).toContain("--isolated");
-        expect(spec.args).not.toContain("chrome-devtools-mcp@latest");
+        expect(spec.args).not.toContain(CHROME_DEVTOOLS_MCP_SPEC);
       },
     );
 
@@ -853,7 +853,7 @@ process.stdout.write(JSON.stringify(resolveTransportSpec()));`,
 
       expect(spec.command).toBe(executable);
       expect(spec.args).toContain("--isolated");
-      expect(spec.args).not.toContain("chrome-devtools-mcp@latest");
+      expect(spec.args).not.toContain(CHROME_DEVTOOLS_MCP_SPEC);
     });
   });
 
@@ -867,7 +867,7 @@ process.stdout.write(JSON.stringify(resolveTransportSpec()));`,
     const spec = resolveTransportSpec(probe);
     expect(spec.command).toBe("/opt/bin/chrome-devtools-mcp");
     expect(spec.args).not.toContain("-y");
-    expect(spec.args).not.toContain("chrome-devtools-mcp@latest");
+    expect(spec.args).not.toContain(CHROME_DEVTOOLS_MCP_SPEC);
     expect(spec.args).toContain("--isolated");
     expect(spec.args).toContain("--headless");
   });
@@ -1027,7 +1027,7 @@ describe("resolveTransport / createTransport", () => {
       expect(selection.spec.command).toBe("npx");
       expect(selection.spec.args.slice(0, 2)).toEqual([
         "-y",
-        "chrome-devtools-mcp@latest",
+        CHROME_DEVTOOLS_MCP_SPEC,
       ]);
     },
   );
