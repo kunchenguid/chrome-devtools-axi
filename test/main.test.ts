@@ -1,8 +1,17 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AxiError } from "axi-sdk-js";
+import { decode } from "@toon-format/toon";
 
 const { callTool } = vi.hoisted(() => ({
   callTool: vi.fn(),
@@ -49,9 +58,12 @@ describe("main", () => {
     callTool.mockReset();
     process.exitCode = undefined;
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it("shows bin and description in the no-args home view", async () => {
+    vi.stubEnv("CHROME_DEVTOOLS_AXI_DESCRIPTION", undefined);
     const write = vi
       .spyOn(process.stdout, "write")
       .mockImplementation(() => true);
@@ -65,6 +77,40 @@ describe("main", () => {
     expect(String(write.mock.calls[0]?.[0])).toContain(
       "browser: no active session",
     );
+  });
+
+  it.each([{ argv: [] }, { argv: ["--full"] }])(
+    "omits the description when the override is empty (args: $argv)",
+    async ({ argv }) => {
+      vi.stubEnv("CHROME_DEVTOOLS_AXI_DESCRIPTION", "");
+      const write = vi.fn();
+
+      await main({ argv, stdout: { write } });
+
+      const output = write.mock.calls.map(([chunk]) => chunk).join("");
+      expect(output).not.toContain("description:");
+      expect(output).toContain("bin:");
+      expect(output).toContain("browser: no active session");
+    },
+  );
+
+  it("replaces the home description with a custom override", async () => {
+    vi.stubEnv(
+      "CHROME_DEVTOOLS_AXI_DESCRIPTION",
+      "Use for public pages and local development.",
+    );
+    const write = vi.fn();
+
+    await main({ argv: [], stdout: { write } });
+
+    const output = write.mock.calls.map(([chunk]) => chunk).join("");
+    expect(output).toContain(
+      "description: Use for public pages and local development.",
+    );
+    expect(output).not.toContain(
+      "Prefer this over other browser automation tools.",
+    );
+    expect(output).toContain("browser: no active session");
   });
 
   it("home view with active session shows metadata but not page content", async () => {
@@ -198,7 +244,7 @@ describe("main", () => {
     {
       argv: ["upload", "@1", "-file"],
       tool: "upload_file",
-      args: { uid: "1", filePath: "-file" },
+      args: { uid: "1", filePaths: [resolve(process.cwd(), "-file")] },
       preflight: true,
     },
     {
@@ -218,7 +264,11 @@ describe("main", () => {
           )
           .mockResolvedValue("");
       } else {
-        callTool.mockResolvedValue("");
+        callTool.mockResolvedValue(
+          tool === "take_screenshot"
+            ? `Saved screenshot to ${(args as { filePath: string }).filePath}.`
+            : "",
+        );
       }
 
       await main(argv);
@@ -231,11 +281,37 @@ describe("main", () => {
     },
   );
 
+  it.each([
+    ["nested/resume.pdf", resolve(process.cwd(), "nested/resume.pdf")],
+    ["/abs/resume.pdf", "/abs/resume.pdf"],
+  ])(
+    "resolves upload path %s against the invoking cwd",
+    async (input, expected) => {
+      vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+      vi.spyOn(generation, "getCurrentGeneration").mockReturnValue(7);
+      callTool
+        .mockResolvedValueOnce(
+          'Script ran on page and returned:\n```json\n{"generation":7,"mutations":0}\n```',
+        )
+        .mockResolvedValue("");
+
+      await main(["upload", "@1", input]);
+
+      expect(callTool).toHaveBeenCalledWith(
+        "upload_file",
+        expect.objectContaining({ uid: "1", filePaths: [expected] }),
+      );
+      expect(process.exitCode).toBeUndefined();
+    },
+  );
+
   it("keeps command-specific flags available", async () => {
     const write = vi
       .spyOn(process.stdout, "write")
       .mockImplementation(() => true);
-    callTool.mockResolvedValueOnce("");
+    callTool.mockResolvedValueOnce(
+      `Saved screenshot to ${resolve(process.cwd(), "./shot.png")}.`,
+    );
 
     await main(["screenshot", "./shot.png", "--full-page"]);
 
@@ -260,6 +336,161 @@ describe("main", () => {
 
     expect(callTool).toHaveBeenCalledWith(tool, args);
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each([
+    { dir: "down", method: "scrollBy", coords: [0, 500] },
+    { dir: "up", method: "scrollBy", coords: [0, -500] },
+    { dir: "top", method: "scrollTo", coords: [0, 0] },
+    { dir: "bottom", method: "scrollTo", coords: [0, 1234] },
+  ])(
+    "scroll $dir sends a callable that scrolls the window exactly once",
+    async ({ dir, method, coords }) => {
+      vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+      callTool.mockResolvedValue("");
+
+      await main(["scroll", dir]);
+
+      expect(callTool.mock.calls.map(([tool]) => tool)).toEqual([
+        "evaluate_script",
+        "evaluate_script",
+        "take_snapshot",
+        "evaluate_script",
+      ]);
+      const scrolls: Array<[string, number, number]> = [];
+      vi.stubGlobal("window", {
+        scrollBy: (x: number, y: number) => scrolls.push(["scrollBy", x, y]),
+        scrollTo: (x: number, y: number) => scrolls.push(["scrollTo", x, y]),
+      });
+      vi.stubGlobal("document", { body: { scrollHeight: 1234 } });
+
+      const compiled = new Function(
+        `return (${callTool.mock.calls[0][1].function})`,
+      )();
+      expect(typeof compiled).toBe("function");
+      compiled();
+      expect(scrolls).toEqual([[method, ...coords]]);
+      expect(process.exitCode).toBeUndefined();
+    },
+  );
+
+  it("wait <ms> sends a callable whose promise settles after the delay", async () => {
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    callTool.mockResolvedValue("");
+
+    await main(["wait", "500"]);
+
+    expect(callTool.mock.calls.map(([tool]) => tool)).toEqual([
+      "evaluate_script",
+    ]);
+    const timers: Array<{ fire: () => void; ms: number }> = [];
+    vi.stubGlobal("setTimeout", (fire: () => void, ms: number) => {
+      timers.push({ fire, ms });
+      return timers.length;
+    });
+
+    const compiled = new Function(
+      `return (${callTool.mock.calls[0][1].function})`,
+    )();
+    expect(typeof compiled).toBe("function");
+    const pending = compiled();
+    vi.unstubAllGlobals();
+    expect(pending).toBeInstanceOf(Promise);
+    expect(timers.map((t) => t.ms)).toEqual([500]);
+    timers[0].fire();
+    await expect(pending).resolves.toBeUndefined();
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("wait <ms> past the MCP request timeout sends sleeps that each fit under it (#157)", async () => {
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    callTool.mockResolvedValue("");
+
+    await main(["wait", "65000"]);
+
+    const delays: number[] = [];
+    vi.stubGlobal("setTimeout", (_fire: () => void, ms: number) => {
+      delays.push(ms);
+      return delays.length;
+    });
+    for (const [tool, args] of callTool.mock.calls) {
+      expect(tool).toBe("evaluate_script");
+      new Function(`return (${args.function})`)()();
+    }
+    vi.unstubAllGlobals();
+    expect(delays).toEqual([20000, 20000, 20000, 5000]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each([false, true])(
+    "reload snapshots the selected page (full: %s)",
+    async (full) => {
+      const write = vi.fn();
+      vi.spyOn(generation, "bumpGeneration").mockReturnValue(8);
+      const snapshot =
+        'RootWebArea "Reloaded"\n  uid=1 heading "Fresh state"\n' +
+        '  StaticText "content"\n'.repeat(1000) +
+        '  StaticText "snapshot end"';
+      callTool
+        .mockResolvedValueOnce("Reloaded the page")
+        .mockResolvedValueOnce("")
+        .mockResolvedValueOnce(snapshot)
+        .mockResolvedValueOnce("");
+
+      await main({
+        argv: ["reload", ...(full ? ["--full"] : [])],
+        stdout: { write },
+      });
+
+      expect(callTool.mock.calls).toEqual([
+        ["navigate_page", { type: "reload" }],
+        ["evaluate_script", expect.any(Object)],
+        ["take_snapshot"],
+        ["evaluate_script", expect.any(Object)],
+      ]);
+      const output = write.mock.calls.map(([chunk]) => chunk).join("");
+      expect(output).toContain("title: Reloaded");
+      expect(output).toContain("snapshot:");
+      expect(output).toContain('uid=g8:1 heading "Fresh state"');
+      if (full) {
+        expect(output).toContain("snapshot end");
+        expect(output).not.toContain("(truncated,");
+      } else {
+        expect(output).not.toContain("snapshot end");
+        expect(output).toContain("(truncated,");
+        expect(output).toContain("chrome-devtools-axi reload --full");
+      }
+      expect(process.exitCode).toBeUndefined();
+    },
+  );
+
+  it("reload surfaces navigation failures without taking a snapshot", async () => {
+    const write = vi.fn();
+    callTool.mockRejectedValueOnce(
+      new CdpError("No page is currently selected", "BROWSER_ERROR"),
+    );
+
+    await main({ argv: ["reload"], stdout: { write } });
+
+    expect(callTool.mock.calls).toEqual([
+      ["navigate_page", { type: "reload" }],
+    ]);
+    expect(write.mock.calls.map(([chunk]) => chunk).join("")).toContain(
+      "No page is currently selected",
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("reload rejects unknown flags before calling MCP", async () => {
+    const write = vi.fn();
+
+    await main({ argv: ["reload", "--unknown"], stdout: { write } });
+
+    expect(callTool).not.toHaveBeenCalled();
+    expect(write.mock.calls.map(([chunk]) => chunk).join("")).toContain(
+      "Unknown flag --unknown",
+    );
+    expect(process.exitCode).toBe(2);
   });
 
   it("recovers open by creating a page when the browser is not yet connected", async () => {
@@ -318,7 +549,7 @@ describe("main", () => {
     const write = vi
       .spyOn(process.stdout, "write")
       .mockImplementation(() => true);
-    callTool.mockResolvedValueOnce("");
+    callTool.mockResolvedValueOnce("Saved screenshot to /caller/dir/shot.png.");
 
     await main(["screenshot", "./shot.png"]);
 
@@ -329,12 +560,152 @@ describe("main", () => {
     expect(String(write.mock.calls[0]?.[0])).toContain(expected);
   });
 
+  it.each([
+    { status: "plain", suffix: "" },
+    {
+      status: "viewport",
+      suffix:
+        '\nEmulating viewport: {"width":390,"height":844,"deviceScaleFactor":1,"isMobile":true,"hasTouch":true}',
+    },
+    { status: "color scheme", suffix: "\nEmulating color scheme: dark" },
+    {
+      status: "offline network",
+      suffix:
+        "\nEmulating network conditions: Offline\nDefault navigation timeout set to 30000 ms",
+    },
+    { status: "user agent", suffix: "\nEmulating user agent: Bot/shot.png." },
+  ])("reports the MCP saved path with $status status", async ({ suffix }) => {
+    const write = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    callTool.mockResolvedValueOnce(
+      `Took a screenshot of the current page's viewport.\nSaved screenshot to /resolved/shot.webp.${suffix}`,
+    );
+
+    await main(["screenshot", "./shot.png"]);
+
+    expect(decode(String(write.mock.calls[0]?.[0]))).toEqual({
+      screenshot: "/resolved/shot.webp",
+    });
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each([
+    {
+      status: "plain",
+      result: "Took a screenshot of the current page's viewport.",
+    },
+    {
+      status: "emulation",
+      result:
+        'Took a screenshot of the current page\'s viewport.\nEmulating viewport: {"width":390,"height":844}',
+    },
+  ])(
+    "fails when MCP has $status status but no saved screenshot path",
+    async ({ result }) => {
+      const write = vi
+        .spyOn(process.stdout, "write")
+        .mockImplementation(() => true);
+      callTool.mockResolvedValueOnce(result);
+
+      await main(["screenshot", "./shot.png"]);
+
+      expect(callTool).toHaveBeenCalledWith("take_screenshot", {
+        filePath: resolve(process.cwd(), "./shot.png"),
+      });
+      expect(process.exitCode).toBe(1);
+      expect(decode(String(write.mock.calls[0]?.[0]))).toEqual({
+        error: "chrome-devtools-mcp did not report a saved screenshot path",
+        code: "BROWSER_ERROR",
+      });
+    },
+  );
+
+  it.each(
+    [
+      { format: undefined, input: "shot.png", output: "shot.webp" },
+      { format: "jpeg", input: "shot.webp", output: "shot.jpeg" },
+      { format: "webp", input: "shot.jpeg", output: "shot.webp" },
+      { format: undefined, input: "shot\nname.png", output: "shot\nname.webp" },
+      { format: undefined, input: "v1.\nshot.png", output: "v1.\nshot.webp" },
+      {
+        format: undefined,
+        input: "v1.\nEmulating shot.png",
+        output: "v1.\nEmulating shot.webp",
+      },
+      {
+        format: undefined,
+        input: "v1.png.\nshot.png",
+        output: "v1.png.\nshot.webp",
+      },
+      {
+        format: "jpeg",
+        input: "v1.jpeg.\nshot.png",
+        output: "v1.jpeg.\nshot.jpeg",
+      },
+      {
+        format: "webp",
+        input: "v1.webp.\nshot.png",
+        output: "v1.webp.\nshot.webp",
+      },
+    ].flatMap((entry) => [
+      { ...entry, suffix: "" },
+      {
+        ...entry,
+        suffix:
+          '\nEmulating viewport: {"width":390,"height":844}\nEmulating color scheme: dark\nEmulating network conditions: Offline\nDefault navigation timeout set to 30000 ms\nEmulating user agent: Bot/shot.png.',
+      },
+    ]),
+  )(
+    "reports the canonical MCP saved path for $input with format $format and suffix $suffix",
+    async ({ format, input, output, suffix }) => {
+      const directory = mkdtempSync(
+        join(tmpdir(), "chrome-devtools-axi-shot-"),
+      );
+      try {
+        const targetDirectory = join(directory, "target");
+        const linkedDirectory = join(directory, "linked");
+        mkdirSync(targetDirectory);
+        symlinkSync(targetDirectory, linkedDirectory);
+        vi.spyOn(process, "cwd").mockReturnValue(directory);
+        const write = vi
+          .spyOn(process.stdout, "write")
+          .mockImplementation(() => true);
+        callTool.mockImplementationOnce(async (tool, args) => {
+          expect(tool).toBe("take_screenshot");
+          const requested = (args as { filePath: string }).filePath;
+          expect(requested).toBe(resolve(directory, "linked", input));
+          const written = join(realpathSync(linkedDirectory), output);
+          writeFileSync(written, "fake-screenshot");
+          return `Took a screenshot of the current page's viewport.\nSaved screenshot to ${written}.${suffix}`;
+        });
+
+        const argv = ["screenshot", join("linked", input)];
+        if (format) argv.push("--format", format);
+        await main(argv);
+
+        const requested = resolve(directory, "linked", input);
+        const written = join(realpathSync(linkedDirectory), output);
+        expect(existsSync(written)).toBe(true);
+        expect(callTool).toHaveBeenCalledWith("take_screenshot", {
+          filePath: requested,
+          ...(format ? { format } : {}),
+        });
+        expect(decode(String(write.mock.calls[0]?.[0]))).toEqual({
+          screenshot: written,
+        });
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("passes absolute screenshot paths through unchanged", async () => {
     vi.spyOn(process, "cwd").mockReturnValue("/caller/dir");
     const write = vi
       .spyOn(process.stdout, "write")
       .mockImplementation(() => true);
-    callTool.mockResolvedValueOnce("");
+    callTool.mockResolvedValueOnce("Saved screenshot to /tmp/shot.png.");
 
     await main(["screenshot", "/tmp/shot.png"]);
 
@@ -430,6 +801,265 @@ describe("main", () => {
     await main(["perf-stop", "--file"]);
 
     expect(callTool).toHaveBeenCalledWith("performance_stop_trace", {});
+  });
+
+  const evalReturned = (value: string) =>
+    "Script ran on page and returned:\n```json\n" + value + "\n```";
+
+  it("resize confirms the size only after reading the viewport back", async () => {
+    const write = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    callTool
+      .mockResolvedValueOnce("## Pages\n1: about:blank [selected]")
+      .mockResolvedValueOnce(evalReturned("[390,844]"));
+
+    await main(["resize", "390", "844"]);
+
+    expect(callTool.mock.calls.map(([tool]) => tool)).toEqual([
+      "resize_page",
+      "evaluate_script",
+    ]);
+    expect(
+      new Function(`return (${callTool.mock.calls[1][1].function})`)(),
+    ).toBeTypeOf("function");
+    expect(decode(String(write.mock.calls[0]?.[0]))).toEqual({
+      resized: { width: 390, height: 844 },
+    });
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("resize read-back waits up to about a second for the window to settle", async () => {
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    callTool
+      .mockResolvedValueOnce("## Pages\n1: about:blank [selected]")
+      .mockResolvedValueOnce(evalReturned("[390,844]"));
+    await main(["resize", "390", "844"]);
+    const source = callTool.mock.calls[1][1].function;
+
+    const readBack = async (sizes: [number, number][], sleepMs?: number) => {
+      const delays: number[] = [];
+      let step = 0;
+      let clock = 0;
+      const page = {
+        get innerWidth() {
+          return sizes[Math.min(step, sizes.length - 1)][0];
+        },
+        get innerHeight() {
+          return sizes[Math.min(step, sizes.length - 1)][1];
+        },
+        Date: { now: () => clock },
+        setTimeout(resolve: () => void, ms: number) {
+          delays.push(ms);
+          clock += sleepMs ?? ms;
+          step++;
+          resolve();
+        },
+      };
+      const run = new Function("page", `with (page) return (${source})`)(page);
+      return { result: await run(), delays, elapsed: clock };
+    };
+
+    const settling = await readBack([
+      [1280, 720],
+      [1280, 720],
+      [390, 844],
+    ]);
+    expect(settling.result).toEqual([390, 844]);
+    expect(settling.delays).toEqual([50, 50]);
+
+    const stuck = await readBack([
+      [1280, 720],
+      [500, 844],
+    ]);
+    expect(stuck.result).toEqual([500, 844]);
+    expect(stuck.elapsed).toBeGreaterThanOrEqual(1000);
+    expect(stuck.elapsed).toBeLessThanOrEqual(1050);
+    expect(stuck.delays.every((ms) => ms === 50)).toBe(true);
+
+    // A hidden tab throttles timers to about one wake-up per second.
+    const throttled = await readBack([[500, 844]], 1000);
+    expect(throttled.result).toEqual([500, 844]);
+    expect(throttled.elapsed).toBeLessThanOrEqual(2000);
+  });
+
+  it("resize fails with the actual size when the viewport did not change (#154)", async () => {
+    const write = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    callTool
+      .mockResolvedValueOnce("## Pages\n1: about:blank [selected]")
+      .mockResolvedValueOnce(evalReturned("[1200,2029]"));
+
+    await main(["resize", "390", "844"]);
+
+    const output = String(write.mock.calls[0]?.[0]);
+    expect(output).toContain(
+      "Viewport is 1200x2029, not the requested 390x844",
+    );
+    expect(output).toContain("emulate --viewport 390x844x1");
+    expect(output).not.toContain("resized");
+    expect(process.exitCode).toBe(1);
+  });
+});
+
+describe("navigation snapshot output", () => {
+  const savedHome = process.env.HOME;
+  const savedSession = process.env.CHROME_DEVTOOLS_AXI_SESSION;
+  let tmpHome = "";
+  const snapshot =
+    'RootWebArea "Navigation page"\n  uid=1 button "Continue"\n  uid=2 link "Help"';
+
+  afterEach(() => {
+    callTool.mockReset();
+    process.exitCode = undefined;
+    vi.restoreAllMocks();
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    if (savedSession === undefined) {
+      delete process.env.CHROME_DEVTOOLS_AXI_SESSION;
+    } else {
+      process.env.CHROME_DEVTOOLS_AXI_SESSION = savedSession;
+    }
+    if (tmpHome) rmSync(tmpHome, { recursive: true, force: true });
+  });
+
+  function isolateSession(): void {
+    tmpHome = mkdtempSync(join(tmpdir(), "axi-navigation-snapshot-"));
+    process.env.HOME = tmpHome;
+    process.env.CHROME_DEVTOOLS_AXI_SESSION = "navigation-snapshot";
+  }
+
+  function mockSnapshot(): void {
+    callTool.mockImplementation(async (tool: string) =>
+      tool === "take_snapshot" ? snapshot : "",
+    );
+  }
+
+  it.each([
+    {
+      command: "newpage",
+      argv: ["newpage", "https://example.com"],
+      url: "https://example.com",
+    },
+    { command: "selectpage", argv: ["selectpage", "7"], url: undefined },
+  ])(
+    "keeps the automatic snapshot for $command by default",
+    async ({ command, argv, url }) => {
+      isolateSession();
+      const write = vi
+        .spyOn(process.stdout, "write")
+        .mockImplementation(() => true);
+      mockSnapshot();
+
+      await main(argv);
+
+      const output = String(write.mock.calls[0]?.[0]);
+      expect(output).toContain("title: Navigation page");
+      expect(output).toContain("refs: 2");
+      expect(output).toContain("snapshot:");
+      expect(output).toContain("RootWebArea");
+      expect(output).toContain("help[");
+      expect(output).toContain("Run `chrome-devtools-axi click");
+      if (url) expect(output).toContain(`url: "${url}"`);
+      else expect(output).not.toContain("url:");
+      if (command === "selectpage") {
+        expect(callTool).toHaveBeenCalledWith("select_page", { pageId: 7 });
+      }
+      expect(process.exitCode).toBeUndefined();
+    },
+  );
+
+  it.each([
+    {
+      command: "newpage",
+      argv: ["newpage", "--background", "--no-snapshot", "https://example.com"],
+      url: "https://example.com",
+      background: true,
+    },
+    {
+      command: "newpage",
+      argv: ["newpage", "https://example.com", "--full", "--no-snapshot"],
+      url: "https://example.com",
+      background: false,
+    },
+    {
+      command: "selectpage",
+      argv: ["selectpage", "--no-snapshot", "7"],
+      url: undefined,
+      background: false,
+    },
+    {
+      command: "selectpage",
+      argv: ["selectpage", "7", "--full", "--no-snapshot"],
+      url: undefined,
+      background: false,
+    },
+  ])(
+    "$command --no-snapshot returns metadata only",
+    async ({ command, argv, url, background }) => {
+      isolateSession();
+      const write = vi
+        .spyOn(process.stdout, "write")
+        .mockImplementation(() => true);
+      mockSnapshot();
+
+      await main(argv);
+
+      const output = String(write.mock.calls[0]?.[0]);
+      expect(output).toContain("title: Navigation page");
+      expect(output).toContain("refs: 2");
+      expect(output).not.toContain("snapshot:");
+      expect(output).not.toContain("RootWebArea");
+      expect(output).not.toContain("uid=");
+      expect(output).not.toContain("help[");
+      if (url) {
+        expect(output).toContain(`url: "${url}"`);
+        expect(callTool).toHaveBeenCalledWith("new_page", {
+          url,
+          ...(background ? { background: true } : {}),
+        });
+      } else {
+        expect(output).not.toContain("url:");
+        expect(callTool).toHaveBeenCalledWith("select_page", { pageId: 7 });
+      }
+      expect(callTool.mock.calls.map(([tool]) => tool)).toContain(
+        "take_snapshot",
+      );
+      expect(process.exitCode).toBeUndefined();
+    },
+  );
+
+  it("reports a missing page ID when --no-snapshot is the only argument", async () => {
+    isolateSession();
+    const write = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+
+    await main(["selectpage", "--no-snapshot"]);
+
+    const output = String(write.mock.calls[0]?.[0]);
+    expect(output).toContain("Missing page ID");
+    expect(output).not.toContain("Invalid page ID");
+    expect(callTool).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(2);
+  });
+
+  it("keeps the explicit snapshot command unchanged", async () => {
+    isolateSession();
+    const write = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    mockSnapshot();
+
+    await main(["snapshot"]);
+
+    const output = String(write.mock.calls[0]?.[0]);
+    expect(output).toContain("title: Navigation page");
+    expect(output).toContain("snapshot:");
+    expect(output).toContain("RootWebArea");
+    expect(output).toContain("help[");
+    expect(process.exitCode).toBeUndefined();
   });
 });
 

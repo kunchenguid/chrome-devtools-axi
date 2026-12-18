@@ -1,5 +1,100 @@
 # Changelog
 
+## [0.1.46](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.45...chrome-devtools-axi-v0.1.46) (2026-10-28)
+
+
+### Features
+
+* **cli:** add reload command and clarify browser shortcut limits ([#191](https://github.com/kunchenguid/chrome-devtools-axi/issues/191)) ([abfb414](https://github.com/kunchenguid/chrome-devtools-axi/commit/abfb41488808f904a899cdde4989fdc53c6266e2))
+
+## [0.1.45](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.44...chrome-devtools-axi-v0.1.45) (2026-10-25)
+
+
+### Features
+
+* allow overriding or hiding the home description ([#187](https://github.com/kunchenguid/chrome-devtools-axi/issues/187)) ([0b94b40](https://github.com/kunchenguid/chrome-devtools-axi/commit/0b94b40679eb6774e028352288d3d96c947c7651))
+
+## [0.1.44](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.43...chrome-devtools-axi-v0.1.44) (2026-10-16)
+
+
+### Bug Fixes
+
+* **bridge:** honor chrome-devtools-mcp usage-statistics opt-out ([#182](https://github.com/kunchenguid/chrome-devtools-axi/issues/182)) ([30d5e29](https://github.com/kunchenguid/chrome-devtools-axi/commit/30d5e29c41bc2df7f1d4385d8d24a1aa2a749658))
+* **cli:** resolve relative upload paths from the caller's cwd ([#183](https://github.com/kunchenguid/chrome-devtools-axi/issues/183)) ([dcce27e](https://github.com/kunchenguid/chrome-devtools-axi/commit/dcce27eb6a9add08262bb371a297abc197a1602d))
+
+## [0.1.43](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.42...chrome-devtools-axi-v0.1.43) (2026-10-15)
+
+
+### Features
+
+* **cli:** allow metadata-only navigation output ([#179](https://github.com/kunchenguid/chrome-devtools-axi/issues/179)) ([73d1020](https://github.com/kunchenguid/chrome-devtools-axi/commit/73d1020d09588e3e29dd1f1323f56f6150960caf))
+
+## [0.1.42](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.41...chrome-devtools-axi-v0.1.42) (2026-10-13)
+
+
+### Bug Fixes
+
+* **cli:** split long duration waits so they outlast the MCP request timeout ([#174](https://github.com/kunchenguid/chrome-devtools-axi/issues/174)) ([ba2c876](https://github.com/kunchenguid/chrome-devtools-axi/commit/ba2c876d0947c2a91d5aba68f00d66f884e1e879))
+
+## [0.1.41](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.40...chrome-devtools-axi-v0.1.41) (2026-10-12)
+
+
+### Bug Fixes
+
+* **cli:** make resize report the viewport the page actually has ([#172](https://github.com/kunchenguid/chrome-devtools-axi/issues/172)) ([c0bc93e](https://github.com/kunchenguid/chrome-devtools-axi/commit/c0bc93eb3ea20636c15a215127eeb7a252b7597d))
+* **cli:** select the tab new_page created, not the one matching its URL ([#171](https://github.com/kunchenguid/chrome-devtools-axi/issues/171)) ([9e362df](https://github.com/kunchenguid/chrome-devtools-axi/commit/9e362dfd05dceccdae8356eb8982770f271608ed))
+
+## [0.1.40](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.39...chrome-devtools-axi-v0.1.40) (2026-10-10)
+
+
+### Features
+
+* **bridge:** add CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH to launch a custom Chrome binary ([#167](https://github.com/kunchenguid/chrome-devtools-axi/issues/167)) ([13260d5](https://github.com/kunchenguid/chrome-devtools-axi/commit/13260d584841bf167a9ed84121b0ec225a44b69c))
+
+## [0.1.39](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.38...chrome-devtools-axi-v0.1.39) (2026-10-04)
+
+
+### Bug Fixes
+
+* prefer MCP executables on PATH before npm fallbacks ([#164](https://github.com/kunchenguid/chrome-devtools-axi/issues/164)) ([c8c6e1b](https://github.com/kunchenguid/chrome-devtools-axi/commit/c8c6e1b82a4afe272a1dcac4b0870add8a45268d))
+
+## [0.1.38](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.37...chrome-devtools-axi-v0.1.38) (2026-10-02)
+
+
+### Bug Fixes
+
+* **cli:** report screenshots saved after emulate ([#162](https://github.com/kunchenguid/chrome-devtools-axi/issues/162)) ([0e464eb](https://github.com/kunchenguid/chrome-devtools-axi/commit/0e464eb6c1b9f8a621ad9cb86a6a30943b94ef41))
+
+## [0.1.37](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.36...chrome-devtools-axi-v0.1.37) (2026-10-01)
+
+
+### Features
+
+* **bridge:** add opt-in idle timeout and exit when the MCP server ends ([#160](https://github.com/kunchenguid/chrome-devtools-axi/issues/160)) ([77a044b](https://github.com/kunchenguid/chrome-devtools-axi/commit/77a044ba9908765a1e796d41567e0cd64ed81339))
+
+## [0.1.36](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.35...chrome-devtools-axi-v0.1.36) (2026-09-29)
+
+
+### Bug Fixes
+
+* restore single-file uploads ([#152](https://github.com/kunchenguid/chrome-devtools-axi/issues/152)) ([069a753](https://github.com/kunchenguid/chrome-devtools-axi/commit/069a753515c131d7be61a57d21854eeffb9fed27))
+
+## [0.1.35](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.34...chrome-devtools-axi-v0.1.35) (2026-09-21)
+
+
+### Features
+
+* **bridge:** add shared MCP server transport modes ([#139](https://github.com/kunchenguid/chrome-devtools-axi/issues/139)) ([a970109](https://github.com/kunchenguid/chrome-devtools-axi/commit/a970109ced6a91e13f817581a7f05f07ad57f22d))
+
+
+### Bug Fixes
+
+* **bridge:** detect Windows global MCP installs ([#141](https://github.com/kunchenguid/chrome-devtools-axi/issues/141)) ([7b8844f](https://github.com/kunchenguid/chrome-devtools-axi/commit/7b8844f2dec6f318f1f3a8053c492fa16a4a72dc))
+* **bridge:** treat MCP tool errors as unhealthy ([#143](https://github.com/kunchenguid/chrome-devtools-axi/issues/143)) ([cbc313e](https://github.com/kunchenguid/chrome-devtools-axi/commit/cbc313e871c82c917db4e43349c67206162c0980))
+* **cli:** report resolved screenshot output paths ([#140](https://github.com/kunchenguid/chrome-devtools-axi/issues/140)) ([d0834b6](https://github.com/kunchenguid/chrome-devtools-axi/commit/d0834b68d9b75ee196f76adccb05484e8bdc77db))
+* **cli:** restore controlled fills and stale ref safety ([#134](https://github.com/kunchenguid/chrome-devtools-axi/issues/134)) ([03bc156](https://github.com/kunchenguid/chrome-devtools-axi/commit/03bc156f0f71a9d8c25332f94f23f8f1ee4d81a7))
+* **cli:** send callable payloads to evaluate_script for scroll, wait, and run helpers ([#142](https://github.com/kunchenguid/chrome-devtools-axi/issues/142)) ([6c90a9a](https://github.com/kunchenguid/chrome-devtools-axi/commit/6c90a9a566fc510c30c69ff255e5212ee886d1ce))
+
 ## [0.1.34](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.33...chrome-devtools-axi-v0.1.34) (2026-09-03)
 
 

@@ -19,6 +19,7 @@ import {
   PAGE_IDENTITY_CHANGED_ERROR,
   type BridgeClient,
 } from "../src/bridge.js";
+import { AMBIENT_REQUEST_HEADER } from "../src/bridge-script.js";
 import { setSelectedPageId } from "../src/selected-page.js";
 import {
   buildBridgeEarlyExitError,
@@ -699,12 +700,17 @@ function startFakeCallBridge(opts: FakeCallBridgeOptions): Promise<{
   calls: { name: string; args: Record<string, unknown> }[];
   /** The `roots` field seen on each `/call`, in lockstep with `calls`. */
   roots: (string[] | undefined)[];
+  /** Every request, as `METHOD /path`, suffixed ` ambient` when so marked. */
+  requests: string[];
   close: () => Promise<void>;
 }> {
   return new Promise((resolveStart, rejectStart) => {
     const calls: { name: string; args: Record<string, unknown> }[] = [];
     const roots: (string[] | undefined)[] = [];
+    const requests: string[] = [];
     const server = createServer((req, res) => {
+      const ambient = req.headers[AMBIENT_REQUEST_HEADER] === "1";
+      requests.push(`${req.method} ${req.url}${ambient ? " ambient" : ""}`);
       if (req.method === "GET" && req.url?.startsWith("/health")) {
         res.setHeader("Content-Type", "application/json");
         res.statusCode = 200;
@@ -753,6 +759,7 @@ function startFakeCallBridge(opts: FakeCallBridgeOptions): Promise<{
         port,
         calls,
         roots,
+        requests,
         close: () =>
           new Promise<void>((closeResolve) => {
             server.close(() => closeResolve());
@@ -914,7 +921,7 @@ describe("callTool pageId routing", () => {
     });
   });
 
-  it("records a two-row about:blank plus args.url dump so later snapshot works", async () => {
+  it("records a two-row about:blank plus created-tab dump so later snapshot works", async () => {
     await withFakeBridge(
       async (fake) => {
         await callTool("new_page", { url: "https://example.com/" });
@@ -959,7 +966,7 @@ describe("callTool pageId routing", () => {
       {
         listPages: "## Pages\n1: https://attacker.example/ [selected]",
         toolResults: {
-          new_page: "## Pages\n1: https://new.example/",
+          new_page: "## Pages\n1: https://new.example/ [selected]",
         },
       },
     );
@@ -992,15 +999,14 @@ describe("callTool pageId routing", () => {
     );
   });
 
-  it("leaves routing unset when two complete rows both match args.url", async () => {
+  it("records the created tab when another tab already has the same URL", async () => {
     await withFakeBridge(
       async (fake) => {
         await callTool("new_page", { url: "https://example.com/" });
-        await expect(callTool("take_snapshot")).rejects.toMatchObject({
-          message: "No page is currently selected",
-        });
+        await callTool("take_snapshot");
         expect(fake.calls).toEqual([
           { name: "new_page", args: { url: "https://example.com/" } },
+          { name: "take_snapshot", args: { pageId: 2 } },
         ]);
       },
       {
@@ -1015,7 +1021,32 @@ describe("callTool pageId routing", () => {
     );
   });
 
-  it("leaves routing unset when no complete row URL matches args.url", async () => {
+  it("records the created tab when its URL changed while loading", async () => {
+    await withFakeBridge(
+      async (fake) => {
+        await callTool("new_page", { url: "https://new.example/" });
+        await callTool("evaluate_script", { function: "() => 1" });
+        expect(fake.calls).toEqual([
+          { name: "new_page", args: { url: "https://new.example/" } },
+          {
+            name: "evaluate_script",
+            args: { function: "() => 1", pageId: 9 },
+          },
+        ]);
+      },
+      {
+        toolResults: {
+          new_page: [
+            "## Pages",
+            "1: https://example.com/",
+            "9: New (https://new.example/?from=redirect) [selected]",
+          ].join("\n"),
+        },
+      },
+    );
+  });
+
+  it("leaves routing unset when no row in the new_page dump is marked selected", async () => {
     await withFakeBridge(
       async (fake) => {
         await callTool("new_page", { url: "https://new.example/" });
@@ -1033,7 +1064,7 @@ describe("callTool pageId routing", () => {
           new_page: [
             "## Pages",
             "1: https://example.com/",
-            "9: https://attacker.example/ [selected]",
+            "9: https://new.example/",
           ].join("\n"),
         },
       },
@@ -1241,6 +1272,19 @@ describe("callTool pageId routing", () => {
         listPages: "## Pages\n9: https://attacker.example/ [selected]",
       },
     );
+  });
+
+  it("marks only the home-view probe's requests as ambient", async () => {
+    await withFakeBridge(async (fake) => {
+      await callTool("select_page", { pageId: 3 });
+      await expect(getSessionSnapshotIfRunning()).resolves.toBe("ok");
+      expect(fake.requests).toEqual([
+        "GET /health?deep=1",
+        "POST /call",
+        "GET /health ambient",
+        "POST /call ambient",
+      ]);
+    });
   });
 
   it("getSessionSnapshotIfRunning degrades to null when no page is selected", async () => {
@@ -1478,7 +1522,7 @@ describe("collectRootDirs", () => {
       expect(networkRoots).toEqual([process.cwd(), outputRoot]);
       expect(
         collectRootDirs("upload_file", {
-          filePath: "/home/user/.ssh/id_rsa",
+          filePaths: ["/home/user/.ssh/id_rsa"],
         }),
       ).toEqual([process.cwd()]);
     } finally {

@@ -2,11 +2,18 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { IncomingMessage, ServerResponse, request } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import {
   BRIDGE_PORT_IN_USE_EXIT_CODE,
+  buildMcpChildEnv,
   buildTransportArgs,
   closeBridgeTransport,
   createBridgeServer,
@@ -25,6 +32,7 @@ import {
   handleBridgeServerError,
   isBridgeClientConnected,
   isBridgeTargetReachable,
+  isIdleActivity,
   PAGE_IDENTITY_CHANGED_ERROR,
   parseBridgeCallPayload,
   removePidFile,
@@ -34,6 +42,8 @@ import {
   type BridgeClient,
 } from "../src/bridge.js";
 import { pathToFileURL } from "node:url";
+import { AMBIENT_REQUEST_HEADER } from "../src/bridge-script.js";
+import type { IdleTracker } from "../src/idle.js";
 import {
   clearSelectedPageId,
   getSelectedPageId,
@@ -174,6 +184,8 @@ describe("buildTransportArgs", () => {
       process.env.CHROME_DEVTOOLS_AXI_WS_HEADERS;
     savedEnv.CHROME_DEVTOOLS_AXI_CHANNEL =
       process.env.CHROME_DEVTOOLS_AXI_CHANNEL;
+    savedEnv.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH =
+      process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH;
     delete process.env.CHROME_DEVTOOLS_AXI_HEADED;
     delete process.env.CHROME_DEVTOOLS_AXI_CHROME_ARGS;
     delete process.env.CHROME_DEVTOOLS_AXI_BROWSER_URL;
@@ -181,6 +193,7 @@ describe("buildTransportArgs", () => {
     delete process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT;
     delete process.env.CHROME_DEVTOOLS_AXI_WS_HEADERS;
     delete process.env.CHROME_DEVTOOLS_AXI_CHANNEL;
+    delete process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH;
   });
 
   afterEach(() => {
@@ -198,6 +211,8 @@ describe("buildTransportArgs", () => {
       savedEnv.CHROME_DEVTOOLS_AXI_WS_HEADERS;
     process.env.CHROME_DEVTOOLS_AXI_CHANNEL =
       savedEnv.CHROME_DEVTOOLS_AXI_CHANNEL;
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH =
+      savedEnv.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH;
   });
 
   it("defaults to headless and isolated", () => {
@@ -303,14 +318,28 @@ describe("buildTransportArgs", () => {
     expect(args).not.toContain("--headless");
   });
 
-  it("--autoConnect takes precedence over --browserUrl and --userDataDir", () => {
+  it("--autoConnect takes precedence over --browserUrl", () => {
     process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT = "1";
     process.env.CHROME_DEVTOOLS_AXI_BROWSER_URL = "http://127.0.0.1:9222";
-    process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR = "/path/to/.chrome-profile";
     const args = buildTransportArgs();
     expect(args).toContain("--autoConnect");
     expect(args).not.toContain("--browserUrl=http://127.0.0.1:9222");
-    expect(args).not.toContain("--userDataDir=/path/to/.chrome-profile");
+  });
+
+  it("passes --userDataDir alongside --autoConnect when USER_DATA_DIR is set", () => {
+    process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT = "1";
+    process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR = "/path/to/.chrome-profile";
+    const args = buildTransportArgs();
+    expect(args).toContain("--autoConnect");
+    expect(args).toContain("--userDataDir=/path/to/.chrome-profile");
+    expect(args).not.toContain("--isolated");
+    expect(args).not.toContain("--headless");
+  });
+
+  it("omits --userDataDir with --autoConnect when USER_DATA_DIR is unset", () => {
+    process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT = "1";
+    const args = buildTransportArgs();
+    expect(args.filter((a) => a.startsWith("--userDataDir"))).toEqual([]);
   });
 
   it("ignores AUTO_CONNECT when not set to '1'", () => {
@@ -367,6 +396,92 @@ describe("buildTransportArgs", () => {
     process.env.CHROME_DEVTOOLS_AXI_CHANNEL = "   ";
     const args = buildTransportArgs();
     expect(args.some((a) => a.startsWith("--channel"))).toBe(false);
+  });
+
+  it("omits --executablePath by default", () => {
+    const args = buildTransportArgs();
+    expect(args.some((a) => a.startsWith("--executablePath"))).toBe(false);
+  });
+
+  it("appends --executablePath in the default launch mode", () => {
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH =
+      "/opt/chrome-for-testing/Google Chrome for Testing";
+    const args = buildTransportArgs();
+    expect(args).toContain(
+      "--executablePath=/opt/chrome-for-testing/Google Chrome for Testing",
+    );
+    expect(args).toContain("--isolated");
+    expect(args).toContain("--headless");
+  });
+
+  it("appends --executablePath alongside --userDataDir", () => {
+    process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR = "/path/to/.chrome-profile";
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH = "/opt/chrome/chrome";
+    const args = buildTransportArgs();
+    expect(args).toContain("--userDataDir=/path/to/.chrome-profile");
+    expect(args).toContain("--executablePath=/opt/chrome/chrome");
+  });
+
+  it("ignores --executablePath when attaching via --autoConnect", () => {
+    process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT = "1";
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH = "/opt/chrome/chrome";
+    const args = buildTransportArgs();
+    expect(args).toContain("--autoConnect");
+    expect(args.some((a) => a.startsWith("--executablePath"))).toBe(false);
+  });
+
+  it("ignores --executablePath when connecting via --browserUrl", () => {
+    process.env.CHROME_DEVTOOLS_AXI_BROWSER_URL = "http://127.0.0.1:9222";
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH = "/opt/chrome/chrome";
+    const args = buildTransportArgs();
+    expect(args).toContain("--browserUrl=http://127.0.0.1:9222");
+    expect(args.some((a) => a.startsWith("--executablePath"))).toBe(false);
+  });
+
+  it("ignores --executablePath when connecting via --wsEndpoint", () => {
+    process.env.CHROME_DEVTOOLS_AXI_BROWSER_URL =
+      "ws://127.0.0.1:9222/devtools/browser/abc123";
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH = "/opt/chrome/chrome";
+    const args = buildTransportArgs();
+    expect(args.some((a) => a.startsWith("--executablePath"))).toBe(false);
+  });
+
+  it("trims surrounding whitespace from the executable path", () => {
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH = "  /opt/chrome/chrome  ";
+    const args = buildTransportArgs();
+    expect(args).toContain("--executablePath=/opt/chrome/chrome");
+  });
+
+  it("ignores a blank executable path", () => {
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH = "   ";
+    const args = buildTransportArgs();
+    expect(args.some((a) => a.startsWith("--executablePath"))).toBe(false);
+  });
+
+  it("prefers --executablePath over --channel in the default launch mode", () => {
+    process.env.CHROME_DEVTOOLS_AXI_CHANNEL = "beta";
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH = "/opt/chrome/chrome";
+    const args = buildTransportArgs();
+    expect(args).toContain("--executablePath=/opt/chrome/chrome");
+    expect(args.some((a) => a.startsWith("--channel"))).toBe(false);
+  });
+
+  it("prefers --executablePath over --channel with --userDataDir", () => {
+    process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR = "/path/to/.chrome-profile";
+    process.env.CHROME_DEVTOOLS_AXI_CHANNEL = "beta";
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH = "/opt/chrome/chrome";
+    const args = buildTransportArgs();
+    expect(args).toContain("--executablePath=/opt/chrome/chrome");
+    expect(args.some((a) => a.startsWith("--channel"))).toBe(false);
+  });
+
+  it("keeps --channel with --autoConnect when an executable path is set", () => {
+    process.env.CHROME_DEVTOOLS_AXI_AUTO_CONNECT = "1";
+    process.env.CHROME_DEVTOOLS_AXI_CHANNEL = "beta";
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH = "/opt/chrome/chrome";
+    const args = buildTransportArgs();
+    expect(args).toContain("--channel=beta");
+    expect(args.some((a) => a.startsWith("--executablePath"))).toBe(false);
   });
 
   it("routes ws:// BROWSER_URL to --wsEndpoint", () => {
@@ -597,12 +712,13 @@ describe("resolveTransportSpec", () => {
     expect(spec.command).toBe("npx");
   });
 
-  it("auto-detects a globally-installed chrome-devtools-mcp when MCP_PATH is unset", () => {
+  it("auto-detects a globally-installed chrome-devtools-mcp when MCP_PATH and PATH are unavailable", () => {
     const probe = {
       existsSync: (path: string) =>
         path ===
         "/usr/lib/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js",
-      getNpmPrefix: () => "/usr",
+      getNpmPrefix: vi.fn(() => "/usr"),
+      findOnPath: vi.fn(() => null),
     };
     const spec = resolveTransportSpec(probe);
     expect(spec.command).toBe(process.execPath);
@@ -612,6 +728,10 @@ describe("resolveTransportSpec", () => {
     expect(spec.args).not.toContain("-y");
     expect(spec.args).not.toContain("chrome-devtools-mcp@latest");
     expect(spec.args).toContain("--isolated");
+    expect(probe.findOnPath).toHaveBeenCalledWith("chrome-devtools-mcp");
+    expect(probe.findOnPath.mock.invocationCallOrder[0]).toBeLessThan(
+      probe.getNpmPrefix.mock.invocationCallOrder[0],
+    );
   });
 
   it("falls back to npx when auto-detection finds nothing", () => {
@@ -631,6 +751,197 @@ describe("resolveTransportSpec", () => {
     };
     const spec = resolveTransportSpec(probe);
     expect(spec.command).toBe("npx");
+  });
+
+  describe("PATH scanner", () => {
+    let dir: string;
+    const executableName =
+      process.platform === "win32"
+        ? "chrome-devtools-mcp.exe"
+        : "chrome-devtools-mcp";
+    const bridgeUrl = new URL("../src/bridge.ts", import.meta.url).href;
+
+    beforeEach(() => {
+      dir = mkdtempSync(join(process.cwd(), ".mcp-path-test-"));
+    });
+
+    afterEach(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    function resolveWithPath(
+      path: string | undefined,
+      platform: NodeJS.Platform = process.platform,
+    ) {
+      const env = { ...process.env };
+      if (path === undefined) delete env.PATH;
+      else env.PATH = path;
+      const output = execFileSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "-e",
+          `import { resolveTransportSpec } from ${JSON.stringify(bridgeUrl)};
+Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });
+process.stdout.write(JSON.stringify(resolveTransportSpec()));`,
+        ],
+        {
+          cwd: dir,
+          env,
+          encoding: "utf8",
+        },
+      );
+      return JSON.parse(output);
+    }
+
+    it.each(["cmd", "bat"])(
+      "skips a Windows .%s shim on PATH and falls back to npx",
+      (extension) => {
+        writeFileSync(
+          join(dir, `chrome-devtools-mcp.${extension}`),
+          "@echo off\r\nexit /b 0\r\n",
+        );
+
+        const spec = resolveWithPath(dir, "win32");
+
+        expect(spec.command).toBe("npx");
+        expect(spec.args.slice(0, 2)).toEqual([
+          "-y",
+          "chrome-devtools-mcp@latest",
+        ]);
+      },
+    );
+
+    it("does not resolve a cwd executable when PATH is unset", () => {
+      const executable = join(dir, executableName);
+      writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+      const spec = resolveWithPath(undefined);
+
+      expect(spec.command).not.toBe(executable);
+      expect(spec.args).not.toContain(executable);
+      expect(spec.args).toContain("--isolated");
+    });
+
+    it
+      .skipIf(process.platform === "win32")
+      .each(["", ":missing", "missing::other", "missing:"])(
+      "resolves empty POSIX PATH components from cwd: %s",
+      (path) => {
+        const executable = join(dir, executableName);
+        writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+        const spec = resolveWithPath(path);
+
+        expect(spec.command).toBe(executable);
+        expect(spec.args).toContain("--isolated");
+        expect(spec.args).not.toContain("chrome-devtools-mcp@latest");
+      },
+    );
+
+    it("skips a directory named like the executable for a later regular file", () => {
+      const first = join(dir, "first");
+      const later = join(dir, "later");
+      mkdirSync(join(first, executableName), { recursive: true });
+      mkdirSync(later);
+      const executable = join(later, executableName);
+      writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+      const spec = resolveWithPath([first, later].join(delimiter));
+
+      expect(spec.command).toBe(executable);
+      expect(spec.args).toContain("--isolated");
+      expect(spec.args).not.toContain("chrome-devtools-mcp@latest");
+    });
+  });
+
+  it("uses a chrome-devtools-mcp executable on PATH when no global install is found", () => {
+    const probe = {
+      existsSync: () => false,
+      getNpmPrefix: () => "/usr",
+      findOnPath: (name: string) =>
+        name === "chrome-devtools-mcp" ? "/opt/bin/chrome-devtools-mcp" : null,
+    };
+    const spec = resolveTransportSpec(probe);
+    expect(spec.command).toBe("/opt/bin/chrome-devtools-mcp");
+    expect(spec.args).not.toContain("-y");
+    expect(spec.args).not.toContain("chrome-devtools-mcp@latest");
+    expect(spec.args).toContain("--isolated");
+    expect(spec.args).toContain("--headless");
+  });
+
+  it("uses a PATH executable when npm prefix is unavailable", () => {
+    const probe = {
+      existsSync: () => false,
+      getNpmPrefix: () => null,
+      findOnPath: () => "/opt/bin/chrome-devtools-mcp",
+    };
+    expect(resolveTransportSpec(probe).command).toBe(
+      "/opt/bin/chrome-devtools-mcp",
+    );
+  });
+
+  it("prefers a PATH executable over the npm global install without invoking npm", () => {
+    const globalPath =
+      "/usr/lib/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js";
+    const probe = {
+      existsSync: vi.fn((path: string) => path === globalPath),
+      getNpmPrefix: vi.fn(() => "/usr"),
+      findOnPath: () => "/opt/bin/chrome-devtools-mcp",
+    };
+    const spec = resolveTransportSpec(probe);
+    expect(spec.command).toBe("/opt/bin/chrome-devtools-mcp");
+    expect(spec.args).toContain("--isolated");
+    expect(spec.args).not.toContain(globalPath);
+    expect(probe.getNpmPrefix).not.toHaveBeenCalled();
+    expect(probe.existsSync).not.toHaveBeenCalled();
+  });
+
+  it("prefers a PATH executable over the Windows npm global layout without invoking npm", () => {
+    const winPath = join(
+      "C:\\npm",
+      "node_modules",
+      "chrome-devtools-mcp",
+      "build",
+      "src",
+      "bin",
+      "chrome-devtools-mcp.js",
+    );
+    const probe = {
+      existsSync: vi.fn((path: string) => path === winPath),
+      getNpmPrefix: vi.fn(() => "C:\\npm"),
+      findOnPath: () => "/opt/bin/chrome-devtools-mcp",
+    };
+    const spec = resolveTransportSpec(probe);
+    expect(spec.command).toBe("/opt/bin/chrome-devtools-mcp");
+    expect(spec.args).not.toContain(winPath);
+    expect(probe.getNpmPrefix).not.toHaveBeenCalled();
+    expect(probe.existsSync).not.toHaveBeenCalled();
+  });
+
+  it("falls back to npx when PATH has no chrome-devtools-mcp", () => {
+    const probe = {
+      existsSync: () => false,
+      getNpmPrefix: () => "/usr",
+      findOnPath: () => null,
+    };
+    expect(resolveTransportSpec(probe).command).toBe("npx");
+  });
+
+  it("explicit MCP_PATH wins without probing PATH or npm", () => {
+    process.env.CHROME_DEVTOOLS_AXI_MCP_PATH = "/explicit/override.js";
+    const probe = {
+      existsSync: () => false,
+      getNpmPrefix: vi.fn(() => null),
+      findOnPath: vi.fn(() => "/opt/bin/chrome-devtools-mcp"),
+    };
+    const spec = resolveTransportSpec(probe);
+    expect(spec.command).toBe(process.execPath);
+    expect(spec.args[0]).toBe("/explicit/override.js");
+    expect(probe.findOnPath).not.toHaveBeenCalled();
+    expect(probe.getNpmPrefix).not.toHaveBeenCalled();
   });
 
   it("explicit MCP_PATH always wins over auto-detection", () => {
@@ -827,16 +1138,63 @@ describe("resolveTransport / createTransport", () => {
 });
 
 describe("detectGlobalMcpPath", () => {
-  it("returns the canonical MCP path when npm prefix + the file both exist", () => {
+  it("returns the Windows npm global path without a lib segment", () => {
+    const prefix = join("opt", "npm");
+    const expected = join(
+      prefix,
+      "node_modules",
+      "chrome-devtools-mcp",
+      "build",
+      "src",
+      "bin",
+      "chrome-devtools-mcp.js",
+    );
     const probe = {
-      existsSync: (path: string) =>
-        path ===
-        "/opt/npm/lib/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js",
-      getNpmPrefix: () => "/opt/npm",
+      existsSync: (path: string) => path === expected,
+      getNpmPrefix: () => prefix,
+    };
+
+    expect(detectGlobalMcpPath(probe)).toBe(expected);
+  });
+
+  it("returns the POSIX npm global path with a lib segment", () => {
+    const prefix = join("opt", "npm");
+    const expected = join(
+      prefix,
+      "lib",
+      "node_modules",
+      "chrome-devtools-mcp",
+      "build",
+      "src",
+      "bin",
+      "chrome-devtools-mcp.js",
+    );
+    const probe = {
+      existsSync: (path: string) => path === expected,
+      getNpmPrefix: () => prefix,
+    };
+
+    expect(detectGlobalMcpPath(probe)).toBe(expected);
+  });
+
+  it("prefers the POSIX global path when both layouts exist", () => {
+    const prefix = join("opt", "npm");
+    const probe = {
+      existsSync: () => true,
+      getNpmPrefix: () => prefix,
     };
 
     expect(detectGlobalMcpPath(probe)).toBe(
-      "/opt/npm/lib/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js",
+      join(
+        prefix,
+        "lib",
+        "node_modules",
+        "chrome-devtools-mcp",
+        "build",
+        "src",
+        "bin",
+        "chrome-devtools-mcp.js",
+      ),
     );
   });
 
@@ -996,6 +1354,20 @@ describe("isBridgeTargetReachable", () => {
     expect(result).toEqual({ ok: true, pageIdentityChanged: false });
   });
 
+  it("returns ok=false with the MCP tool error when list_pages reports isError", async () => {
+    const client: BridgeClient = {
+      listTools: async () => ({ tools: [] }),
+      callTool: async () => ({
+        isError: true,
+        content: [{ type: "text", text: "Network.enable timed out" }],
+      }),
+      close: async () => {},
+    };
+
+    const result = await isBridgeTargetReachable(client);
+    expect(result).toEqual({ ok: false, reason: "Network.enable timed out" });
+  });
+
   it("returns ok=false with reason when the CDP target is gone", async () => {
     const client: BridgeClient = {
       listTools: async () => ({ tools: [] }),
@@ -1138,6 +1510,31 @@ describe("handleBridgeRequest /health", () => {
     expect(body.status).toBe("error");
     expect(body.error).toContain("CDP target unreachable");
     expect(body.reason).toContain("Target closed");
+  });
+
+  it("returns 503 from /health?deep=1 when list_pages reports an MCP tool error", async () => {
+    const client: BridgeClient = {
+      listTools: async () => ({ tools: [] }),
+      callTool: async () => ({
+        isError: true,
+        content: [{ type: "text", text: "Network.enable timed out" }],
+      }),
+      close: async () => {},
+    };
+    const { res, captured } = makeResponse();
+
+    await handleBridgeRequest(
+      client,
+      makeRequest("GET", "/health?deep=1"),
+      res,
+    );
+
+    expect(captured.statusCode).toBe(503);
+    expect(JSON.parse(captured.body)).toEqual({
+      status: "error",
+      error: "CDP target unreachable",
+      reason: "Network.enable timed out",
+    });
   });
 
   it("invalidates a named session's persisted routing when a deep probe reconnects the browser", async () => {
@@ -2133,5 +2530,107 @@ describe("createBridgeServer", () => {
       else process.env.CHROME_DEVTOOLS_AXI_SESSION = savedSession;
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe("idle activity", () => {
+  const fakeRequest = (headers: Record<string, string>) =>
+    ({ headers }) as unknown as IncomingMessage;
+
+  it("counts an accepted request as activity", () => {
+    expect(isIdleActivity(fakeRequest({ host: "127.0.0.1:9224" }))).toBe(true);
+  });
+
+  it("does not count the CLI's ambient probe as activity", () => {
+    expect(
+      isIdleActivity(
+        fakeRequest({ host: "127.0.0.1:9224", [AMBIENT_REQUEST_HEADER]: "1" }),
+      ),
+    ).toBe(false);
+  });
+
+  it("does not count a request the anti-rebinding gate rejects", () => {
+    expect(isIdleActivity(fakeRequest({ host: "rebound.example:9224" }))).toBe(
+      false,
+    );
+  });
+
+  it("tracks every served request from arrival until its response closes", async () => {
+    const client: BridgeClient = {
+      listTools: async () => ({ tools: [] }),
+      callTool: async () => ({ content: [{ type: "text", text: "ok" }] }),
+      close: async () => {},
+    };
+    const events: string[] = [];
+    const idle: IdleTracker = {
+      begin() {
+        events.push("begin");
+        return (activity) => events.push(`end:${activity}`);
+      },
+    };
+    const server = createBridgeServer(client, "idle-server", idle);
+    const send = (path: string, headers: Record<string, string> = {}) =>
+      new Promise<number | undefined>((done, fail) => {
+        const req = request(
+          { host: "127.0.0.1", port, path, headers },
+          (res) => {
+            res.resume();
+            res.on("end", () => done(res.statusCode));
+          },
+        );
+        req.on("error", fail);
+        req.end();
+      });
+    await new Promise<void>((ready) => {
+      server.listen(0, "127.0.0.1", ready);
+    });
+    const { port } = server.address() as AddressInfo;
+    try {
+      expect(await send("/health")).toBe(200);
+      expect(await send("/health", { [AMBIENT_REQUEST_HEADER]: "1" })).toBe(
+        200,
+      );
+      expect(await send("/health", { host: "rebound.example" })).toBe(403);
+      // The response is sent before its "close" event; let that land.
+      await new Promise((settle) => setImmediate(settle));
+
+      expect(events).toEqual([
+        "begin",
+        "end:true",
+        "begin",
+        "end:false",
+        "begin",
+        "end:false",
+      ]);
+    } finally {
+      await new Promise<void>((closed) => {
+        server.close(() => closed());
+      });
+    }
+  });
+});
+
+describe("buildMcpChildEnv", () => {
+  it.each(["CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS", "CI"])(
+    "forwards %s without unrelated variables",
+    (key) => {
+      const env = buildMcpChildEnv({
+        PATH: process.env.PATH,
+        [key]: "1",
+        CHROME_DEVTOOLS_AXI_SESSION: "worker-1",
+        SECRET_TOKEN: "do-not-forward",
+        CHROME_DEVTOOLS_MCP_OTHER_SETTING: "do-not-forward",
+      });
+      expect(env[key]).toBe("1");
+      expect(env).not.toHaveProperty("SECRET_TOKEN");
+      expect(env).not.toHaveProperty("CHROME_DEVTOOLS_MCP_OTHER_SETTING");
+      expect(env).not.toHaveProperty("CHROME_DEVTOOLS_AXI_SESSION");
+    },
+  );
+
+  it("keeps the SDK default environment", () => {
+    const env = buildMcpChildEnv({});
+    if (process.env.PATH) expect(env.PATH).toBe(process.env.PATH);
+    expect(env).not.toHaveProperty("CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS");
   });
 });

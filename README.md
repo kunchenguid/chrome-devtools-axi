@@ -155,7 +155,7 @@ In URL-only shared mode, the bridge uses Streamable HTTP directly instead:
 ```
 
 - **Persistent bridge** — a detached process keeps the selected MCP session alive across commands, so Chrome doesn't restart every invocation
-- **Auto-lifecycle** — the bridge starts on first command, writes a PID file to `~/.chrome-devtools-axi/bridge.pid`, recycles stale CDP targets after a deep health check, and reaps child processes on stop
+- **Auto-lifecycle** — the bridge starts on first command, writes a PID file to `~/.chrome-devtools-axi/bridge.pid`, and is reused only after a deep health check (`/health?deep=1`, one CDP `list_pages`). A bridge whose browser has died is terminated and respawned. Startup waits until `CHROME_DEVTOOLS_AXI_BRIDGE_TIMEOUT_MS` (default 30s). On stop, the bridge kills its process group; teardown escalates SIGTERM to SIGKILL, and only when `ps` confirms that PID is a bridge, so stdio-launched chrome-devtools-mcp and Chrome children are reaped. A bridge also shuts itself down when its stdio chrome-devtools-mcp process exits, since it can serve nothing without it. Otherwise it runs until `stop` unless you opt into an [idle timeout](#idle-timeout).
 - **Snapshot parsing** — accessibility tree snapshots are extracted and analyzed for interactive elements (`uid=` refs)
 - **TOON encoding** — structured metadata uses [TOON format](https://www.npmjs.com/package/@toon-format/toon) for compact, token-efficient output
 
@@ -170,6 +170,7 @@ In URL-only shared mode, the bridge uses Streamable HTTP directly instead:
 | `screenshot <p>`  | Save a screenshot to a file                  |
 | `scroll <dir>`    | Scroll: up, down, top, bottom                |
 | `back`            | Navigate back                                |
+| `reload`          | Reload the selected page and snapshot        |
 | `wait <ms\|text>` | Wait for time or text to appear              |
 | `eval <js>`       | Evaluate a JavaScript expression or function |
 | `run`             | Execute a multi-step script from stdin       |
@@ -195,6 +196,13 @@ chrome-devtools-axi eval "() => { const rows = [...document.querySelectorAll('tr
 | `dialog <accept\|dismiss>` | Handle a browser dialog        |
 | `upload @<uid> <path>`     | Upload a file through an input |
 
+`press` delivers keys to the page via CDP `Input.dispatchKeyEvent`, not as
+browser commands. Browser shortcuts such as `Meta+R`, `Ctrl+R`, and `Meta+L`
+do not trigger browser actions. To refresh the selected page, use
+`chrome-devtools-axi reload` (or `chrome-devtools-axi eval '() => location.reload()'`).
+Like other snapshot-producing commands, `reload` accepts `--full` for an
+untruncated snapshot.
+
 ### Page Management
 
 | Command           | Description                 |
@@ -204,6 +212,32 @@ chrome-devtools-axi eval "() => { const rows = [...document.querySelectorAll('tr
 | `selectpage <id>` | Switch to a tab by ID       |
 | `closepage <id>`  | Close a tab by ID           |
 | `resize <w> <h>`  | Resize the browser viewport |
+
+By default, `newpage` and `selectpage` print the automatic accessibility tree
+and snapshot-derived suggestions. Use `--no-snapshot` when navigating to a page
+and continuing with `eval` or another chained command without needing element
+UIDs. It suppresses only the printed tree and its derived guidance: capture
+still runs, preserving page metadata and fresh element-reference generations.
+Leave it off for UID-based `click`/`fill` workflows, or run `snapshot` explicitly.
+The flag may appear before or after the URL/page ID and takes precedence over
+`--full`.
+
+```sh
+chrome-devtools-axi newpage https://example.com --no-snapshot
+chrome-devtools-axi selectpage 1 --no-snapshot
+```
+
+Tabs share one cookie jar unless `newpage` is given `--context <name>`. That opens the tab in a separate browser context (chrome-devtools-mcp's `isolatedContext`) with its own cookies and storage, so one browser can hold two sign-ins at once or a signed-out view beside a signed-in one. Later `newpage --context` calls with the same name join that context. Names are kept by the bridge, so each named session has its own, and after the bridge stops a name starts a fresh context. Stopping the bridge closes Chrome when AXI launched it; in a browser something else started (`CHROME_DEVTOOLS_AXI_BROWSER_URL` or `CHROME_DEVTOOLS_AXI_AUTO_CONNECT`), tabs already open in the old context stay open. Names use 1-64 characters from `[A-Za-z0-9._-]`, not starting with `-`.
+
+```sh
+chrome-devtools-axi newpage https://example.com --context signed-out
+```
+
+`resize` reads the page's viewport back and fails, naming the actual size, when it did not reach the requested size (an emulated viewport, page zoom or the window's minimum size can hold it); use `emulate --viewport` then.
+
+Page-scoped tools require a selected page. `pages` only lists tabs and never changes the selection. `selectpage` sets it. `newpage` (and `open` when it has to create a tab) selects the tab chrome-devtools-mcp reports as selected in its own listing, which is the tab it just created, even when that URL is already open in another tab or changed while loading; a title continuation, no marked row, more than one `[selected]` line anywhere in the listing, a repeated `## Pages` section or page id, or chrome-devtools-mcp's note that it moved its selection off a closed tab leaves the selection unset, and the next page-scoped command fails until `selectpage`. The selected column in `pages` is AXI's selection, not the MCP `[selected]` marker. Closing the selected tab clears it. There is no automatic retarget onto another tab.
+
+If the browser reconnects in process, every page id is reissued and the selection is dropped. A command that named a page fails instead of running against a new id. `open` then creates a new tab rather than restoring the previous one. If a selected tab is already gone, the command instead fails with a page-unavailable error and clears that selection.
 
 ### Emulation
 
@@ -247,9 +281,10 @@ For large request or response bodies, prefer `network-get <id> --response-file <
 | `update`         | Upgrade the installed CLI to the latest npm version    |
 | `update --check` | Report current vs latest version without installing it |
 
-Running with no command shows the CLI home view. It prepends `bin` and
-`description` metadata, then includes the current snapshot when a browser
-session is active or the no-session status/help block when one is not.
+Running with no command shows the CLI home view. By default, it prepends `bin`
+and `description` metadata (see [Configuration](#configuration) to customize the
+description), then includes the current snapshot when a browser session is active
+or the no-session status/help block when one is not.
 
 ### Flags
 
@@ -263,7 +298,10 @@ are command-specific; the CLI rejects a flag that is not listed by
 | `-v`, `-V`, `--version`     | Show the installed CLI version              |
 | `--check`                   | Check for available updates (update)        |
 | `--full`                    | Show complete output without truncation     |
+| `--no-snapshot`             | Omit auto snapshot (newpage/selectpage)     |
 | `--background`              | Open new page in background (newpage)       |
+| `--context <name>`          | Open in a separate context (newpage)        |
+| `--timeout <ms>`            | Navigation timeout (open/newpage)           |
 | `--uid @<uid>`              | Target a specific element (screenshot)      |
 | `--full-page`               | Capture entire scrollable page (screenshot) |
 | `--format <fmt>`            | Image format: png, jpeg, webp (screenshot)  |
@@ -287,12 +325,29 @@ are command-specific; the CLI rejects a flag that is not listed by
 
 Local output paths for `screenshot`, `heap`, `network-get --response-file`/`--request-file`, `lighthouse --output-dir`, and `perf-start`/`perf-stop --file` resolve against the directory where you invoke the CLI.
 Saved-path output uses the resolved absolute path.
+A denied or failed write exits non-zero with the tool error instead of printing success.
+Snapshots truncate at about 16k characters unless `--full` is set. `eval` output keeps its head and tail when truncated.
+
+Relative file paths for `upload` also resolve against the directory where you invoke the CLI, even if the bridge started in a different directory. Absolute upload paths pass through unchanged.
 
 `console --type` accepts `log`, `debug`, `info`, `error`, `warn`, `dir`, `dirxml`, `table`, `trace`, `clear`, `startGroup`, `startGroupCollapsed`, `endGroup`, `assert`, `profile`, `profileEnd`, `count`, `timeEnd`, `verbose`, `issue`, and `all`.
 `network --type` accepts `document`, `stylesheet`, `image`, `media`, `font`, `script`, `texttrack`, `xhr`, `fetch`, `prefetch`, `eventsource`, `websocket`, `manifest`, `signedexchange`, `ping`, `cspviolationreport`, `preflight`, `fedcm`, `other`, and `all`.
 For both commands, `all` or an omitted `--type` returns every item.
 
 ## Configuration
+
+Set `CHROME_DEVTOOLS_AXI_DESCRIPTION` to replace the home view's description with
+text that fits your browser-tool routing rules. Leave it unset to keep the built-in
+description, or set it to an empty string to omit the description line while
+keeping the session status and help:
+
+```sh
+export CHROME_DEVTOOLS_AXI_DESCRIPTION="Use for public pages and local development."
+# Or omit the description:
+export CHROME_DEVTOOLS_AXI_DESCRIPTION=""
+```
+
+AXI honors chrome-devtools-mcp’s usage-statistics opt-out by forwarding `CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS` and `CI` to the MCP server it launches.
 
 The bridge server port defaults to `9224`. Override it with an environment variable:
 
@@ -342,8 +397,9 @@ how AXI reaches it:
 
 If `CHROME_DEVTOOLS_AXI_MCP_SERVER_URL` is absent or blank, AXI keeps its
 standalone stdio behavior: it starts the selected local
-`chrome-devtools-mcp` process (from `CHROME_DEVTOOLS_AXI_MCP_PATH`, a detected
-global install, or `npx -y chrome-devtools-mcp@latest`) and launches/attaches
+`chrome-devtools-mcp` process (in order: `CHROME_DEVTOOLS_AXI_MCP_PATH`, a
+`chrome-devtools-mcp` executable on `PATH`, a detected global install, or
+`npx -y chrome-devtools-mcp@latest`) and launches/attaches
 Chrome according to the local settings below. A nonblank MCP_PATH without a
 shared URL also remains this local stdio mode.
 
@@ -387,6 +443,21 @@ export CHROME_DEVTOOLS_AXI_CHANNEL=beta
 This selects which Chrome `--autoConnect` attaches to, and which one is launched in the default and `CHROME_DEVTOOLS_AXI_USER_DATA_DIR` modes.
 It is ignored when `CHROME_DEVTOOLS_AXI_BROWSER_URL` is set, since that connects to an explicit endpoint regardless of channel.
 
+With `CHROME_DEVTOOLS_AXI_AUTO_CONNECT=1`, `CHROME_DEVTOOLS_AXI_USER_DATA_DIR` names the profile directory whose `DevToolsActivePort` `--autoConnect` reads, for a Chrome whose profile is not in the default location (such as a Flatpak install) or a non-default profile. It attaches to that running Chrome rather than launching one.
+
+Launch a specific Chrome binary instead of the installed Chrome with `CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH` (chrome-devtools-mcp's `--executablePath`).
+The installer prints the executable path of the downloaded browser; set the variable to that printed path, which depends on your platform and the current stable version:
+
+```sh
+npx @puppeteer/browsers install chrome@stable --path ~/.cache/puppeteer
+# macOS arm64 example; use the path the installer printed
+export CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH="$HOME/.cache/puppeteer/chrome/mac_arm-155.0.8059.39/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+```
+
+It applies only when this tool launches the browser (the default `--isolated` mode and `CHROME_DEVTOOLS_AXI_USER_DATA_DIR`) and is ignored in the `CHROME_DEVTOOLS_AXI_AUTO_CONNECT` and `CHROME_DEVTOOLS_AXI_BROWSER_URL` modes, where the browser is already running.
+For launched browsers it takes precedence over `CHROME_DEVTOOLS_AXI_CHANNEL`, which is then not passed.
+On macOS, prefer a [Chrome for Testing](https://developer.chrome.com/blog/chrome-for-testing) build: a headless copy of the installed Chrome registers with LaunchServices under the installed browser's bundle id, so links clicked in other apps can be delivered to a windowless automation instance instead of the user's browser. Chrome for Testing uses its own bundle id and can never be chosen.
+
 ### Keychain isolation
 
 When chrome-devtools-axi launches Chrome itself - the default `--isolated` mode and `CHROME_DEVTOOLS_AXI_USER_DATA_DIR` - it always passes `--use-mock-keychain` and `--password-store=basic`.
@@ -420,6 +491,32 @@ State is stored in `~/.chrome-devtools-axi/` (named sessions nest under `session
 | --------------------- | ------------------------------------- |
 | `bridge.pid`          | PID and port of the running bridge    |
 | `snapshot-generation` | Counter used to detect stale uid refs |
+
+### Navigation timeout
+
+chrome-devtools-mcp gives a navigation 10 seconds by default, so a heavy page can fail with `Navigation timeout of 10000 ms exceeded`. Opt into a longer wait with `--timeout <ms>` on `open` or `newpage`, or set a default once:
+
+```sh
+chrome-devtools-axi newpage https://example.com/report --timeout 60000
+export CHROME_DEVTOOLS_AXI_NAVIGATION_TIMEOUT_MS=60000
+```
+
+The flag wins over the environment variable. Either must be a positive integer (at most 1000000000); anything else is a usage error. Without either, nothing is sent and the 10-second default applies. The bridge raises its own MCP request deadline above the navigation timeout, so a long navigation is not cut off first.
+
+### Idle timeout
+
+A bridge runs until `chrome-devtools-axi stop` by default, because it is detached from the shell or agent session that started it.
+To have bridges clean up after sessions that never run `stop`, opt into an idle timeout in milliseconds:
+
+```sh
+export CHROME_DEVTOOLS_AXI_IDLE_TIMEOUT_MS=1800000   # 30 minutes
+```
+
+A bridge started with it set shuts itself down, together with the chrome-devtools-mcp process and any browser it launched, once that long passes with no command and no request in flight.
+Every command that talks to the browser counts as activity except the home view: bare `chrome-devtools-axi`, which is also the page summary `setup hooks` shows at agent session start, does not renew the timeout, so starting new agent sessions does not keep an abandoned bridge alive.
+The next command after a shutdown starts a fresh bridge, so pages and state of a browser this tool launched are lost, as after `stop`.
+Unset, blank, or `0` keeps the default; values below `1000` are raised to `1000`, and a value that is not a whole number of milliseconds is ignored.
+A running bridge keeps the setting it started with.
 
 ## Development
 

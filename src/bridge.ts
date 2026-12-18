@@ -17,7 +17,10 @@
  */
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import {
+  getDefaultEnvironment,
+  StdioClientTransport,
+} from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -29,19 +32,37 @@ import {
   type ServerResponse,
 } from "node:http";
 import {
+  accessSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   readFileSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  resolve,
+} from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  AMBIENT_REQUEST_HEADER,
   BRIDGE_PORT_IN_USE_EXIT_CODE,
   PAGE_IDENTITY_CHANGED_ERROR,
   resolveBridgeScript,
 } from "./bridge-script.js";
+import { mcpRequestTimeoutMs } from "./navigation-timeout.js";
+import {
+  createIdleTracker,
+  IDLE_TIMEOUT_ENV,
+  resolveIdleTimeoutMs,
+  type IdleTracker,
+} from "./idle.js";
 import { clearSelectedPageId } from "./selected-page.js";
 import {
   resolveSessionName,
@@ -140,6 +161,10 @@ export async function isBridgeTargetReachable(
       name: "list_pages",
       arguments: {},
     });
+    if (isToolResultError(result)) {
+      const reason = extractToolText(getToolContent(result));
+      return { ok: false, reason: reason || 'Tool "list_pages" failed' };
+    }
     return {
       ok: true,
       pageIdentityChanged: didMcpPageIdentityChange(result),
@@ -342,8 +367,8 @@ export function didMcpPageIdentityChange(
   // UNVERIFIED DEPENDENCY CONTRACT: this assumes chrome-devtools-mcp emits the
   // reconnect notice as the FIRST line of the flattened body (and, for the
   // sibling matcher in `src/client.ts`, appends `Error: <message>` LAST).
-  // Nothing in the test suite pins that order - chrome-devtools-mcp is spawned
-  // via npx, not installed as a devDependency, so there is no build to assert
+  // Nothing in the test suite pins that order - chrome-devtools-mcp is not
+  // installed as a devDependency, so there is no pinned build to assert
   // against. If upstream reorders, the consequence is a less accurate message,
   // not a silent retarget: `isMissingPageError` is an independent net on the
   // last non-empty line, and upstream hands out page ids from a process-wide
@@ -574,11 +599,22 @@ export async function handleBridgeRequest(
   writeJson(res, 404, { error: "not found" });
 }
 
+/**
+ * Whether a finished request renews an opted-in idle timeout: any request the
+ * anti-rebinding gate accepts, except the CLI's ambient home-view probe.
+ */
+export function isIdleActivity(req: IncomingMessage): boolean {
+  return isRequestAllowed(req) && req.headers[AMBIENT_REQUEST_HEADER] !== "1";
+}
+
 export function createBridgeServer(
   client: BridgeClient,
   sessionName?: string,
+  idle?: IdleTracker,
 ): Server {
   return createServer((req, res) => {
+    const end = idle?.begin();
+    if (end) res.once("close", () => end(isIdleActivity(req)));
     void handleBridgeRequest(
       client,
       req,
@@ -656,11 +692,21 @@ export function buildTransportArgs(): string[] {
   const browserUrl = process.env.CHROME_DEVTOOLS_AXI_BROWSER_URL;
   const userDataDir = process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR;
   const channel = process.env.CHROME_DEVTOOLS_AXI_CHANNEL?.trim();
+  const executablePath =
+    process.env.CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH?.trim();
+  const launchesExecutablePath = Boolean(
+    executablePath && !autoConnect && !browserUrl,
+  );
 
   if (autoConnect) {
     // Chrome 144+ built-in remote debugging via chrome://inspect/#remote-debugging.
     // Connects to the user's running Chrome - no separate browser launched.
     args.push("--autoConnect");
+    if (userDataDir) {
+      // Tells --autoConnect which profile's DevToolsActivePort to read, e.g.
+      // a Flatpak Chrome or a non-default profile.
+      args.push(`--userDataDir=${userDataDir}`);
+    }
   } else if (browserUrl) {
     // Connect to an existing Chrome instance - skip --isolated and --headless
     // since the user manages the browser lifecycle externally.
@@ -707,13 +753,26 @@ export function buildTransportArgs(): string[] {
     for (const arg of KEYCHAIN_ISOLATION_CHROME_ARGS) {
       args.push(`--chrome-arg=${arg}`);
     }
+    // Launch modes only, like `--chrome-arg`: an attached browser is already
+    // running, so which binary it came from is not ours to choose. This maps
+    // chrome-devtools-mcp's `--executablePath` so a launched browser can be a
+    // Chrome for Testing build rather than the installed Chrome. On macOS a
+    // headless copy of the installed Chrome shares its bundle id, and
+    // LaunchServices may hand the user's clicked links to that windowless
+    // instance; Chrome for Testing registers under its own bundle id.
+    if (launchesExecutablePath) {
+      args.push(`--executablePath=${executablePath}`);
+    }
   }
 
   // --channel selects which installed Chrome distribution chrome-devtools-mcp
   // targets: the running instance --autoConnect attaches to, or the one launched
   // by default. It is irrelevant when attaching to an explicit endpoint, so it is
   // omitted in BROWSER_URL/wsEndpoint mode. Validation is left to chrome-devtools-mcp.
-  if (channel && !browserUrl) {
+  // chrome-devtools-mcp also declares --channel and --executablePath mutually
+  // exclusive; an explicit binary is more specific than a channel, so it takes
+  // precedence in launch modes, just as an explicit endpoint does above.
+  if (channel && !browserUrl && !launchesExecutablePath) {
     args.push(`--channel=${channel}`);
   }
 
@@ -728,12 +787,18 @@ export function buildTransportArgs(): string[] {
 }
 
 /**
- * Probe interface for {@link detectGlobalMcpPath}. Defaults to real `node:fs`
- * + `npm prefix -g`; injectable for tests.
+ * Local MCP discovery probes for {@link resolveTransportSpec} and
+ * {@link detectGlobalMcpPath}. Defaults to real filesystem, PATH, and
+ * `npm prefix -g` lookups; injectable for tests.
  */
 export interface McpPathProbe {
   existsSync: (path: string) => boolean;
   getNpmPrefix: () => string | null;
+  /**
+   * Resolve an executable by name on `PATH`. Optional so a probe that omits it
+   * never touches the host's real `PATH`.
+   */
+  findOnPath?: (name: string) => string | null;
 }
 /**
  * The command and arguments for a stdio-launched chrome-devtools-mcp process.
@@ -780,32 +845,66 @@ const DEFAULT_MCP_PATH_PROBE: McpPathProbe = {
       return null;
     }
   },
+  findOnPath: (name) => findExecutableOnPath(name),
 };
+
+function findExecutableOnPath(name: string): string | null {
+  const path = process.env.PATH;
+  if (path === undefined) return null;
+  const dirs = path
+    .split(delimiter)
+    .flatMap((dir) =>
+      dir ? [dir] : process.platform === "win32" ? [] : [process.cwd()],
+    );
+  const names = process.platform === "win32" ? [`${name}.exe`] : [name];
+  for (const dir of dirs) {
+    for (const candidate of names) {
+      const full = join(dir, candidate);
+      try {
+        if (!statSync(full).isFile()) continue;
+        accessSync(
+          full,
+          process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK,
+        );
+        return full;
+      } catch {
+        // Not here; keep looking.
+      }
+    }
+  }
+  return null;
+}
 
 /**
  * Auto-detect a globally-installed chrome-devtools-mcp by probing
- * `$(npm prefix -g)/lib/node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js`.
+ * both npm global package layouts: `<prefix>/node_modules/...` (Windows) and
+ * `<prefix>/lib/node_modules/...` (POSIX).
  *
  * Returns the resolved path on success, or null if npm is unavailable or the
- * package isn't installed. Used by {@link resolveTransportSpec} only for local
- * mode when no explicit executable is configured.
+ * package isn't installed. Used as a local-mode fallback by
+ * {@link resolveTransportSpec}; see README Configuration for selection order.
  */
 export function detectGlobalMcpPath(
   probe: McpPathProbe = DEFAULT_MCP_PATH_PROBE,
 ): string | null {
   const prefix = probe.getNpmPrefix();
   if (!prefix || prefix.length === 0) return null;
-  const candidate = join(
-    prefix,
-    "lib",
+  const packagePath = [
     "node_modules",
     "chrome-devtools-mcp",
     "build",
     "src",
     "bin",
     "chrome-devtools-mcp.js",
-  );
-  return probe.existsSync(candidate) ? candidate : null;
+  ];
+  const candidates = [
+    join(prefix, "lib", ...packagePath),
+    join(prefix, ...packagePath),
+  ];
+  for (const candidate of candidates) {
+    if (probe.existsSync(candidate)) return candidate;
+  }
+  return null;
 }
 
 /**
@@ -818,8 +917,10 @@ export function detectGlobalMcpPath(
  * service owns Chrome's policy. See README Configuration for the supported
  * dependency and setup.
  *
- * For local mode, detecting a global install avoids npx bootstrap overhead,
- * which can exceed the bridge's readiness deadline on a slow or cold system.
+ * See README Configuration for local-mode selection order. Preferring an
+ * installed MCP avoids npx bootstrap overhead and registry access, which can
+ * exceed the bridge's readiness deadline or fail outright on a slow, cold,
+ * offline, or sandboxed system.
  */
 export function resolveTransportSpec(
   probe: McpPathProbe = DEFAULT_MCP_PATH_PROBE,
@@ -859,6 +960,12 @@ export function resolveTransportSpec(
   }
 
   const mcpArgs = buildTransportArgs();
+  if (!explicitPath) {
+    const pathBinary = probe.findOnPath?.("chrome-devtools-mcp");
+    if (pathBinary) {
+      return { command: pathBinary, args: mcpArgs.slice(2) };
+    }
+  }
   const mcpPath = explicitPath || detectGlobalMcpPath(probe);
   if (mcpPath) {
     // Strip the npx prefix `["-y", "chrome-devtools-mcp@latest"]` — direct
@@ -906,8 +1013,21 @@ export function resolveTransport(
   return { kind: "stdio", spec: resolveTransportSpec(probe) };
 }
 
+/** Preserve the SDK defaults and the MCP usage-statistics opt-out switches. */
+export function buildMcpChildEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const childEnv = getDefaultEnvironment();
+  for (const key of ["CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS", "CI"]) {
+    const value = env[key];
+    if (value !== undefined) childEnv[key] = value;
+  }
+  return childEnv;
+}
+
 const DEFAULT_BRIDGE_TRANSPORT_FACTORIES: BridgeTransportFactories = {
-  createStdio: (spec) => new StdioClientTransport(spec),
+  createStdio: (spec) =>
+    new StdioClientTransport({ ...spec, env: buildMcpChildEnv() }),
   createHttp: (url) => new StreamableHTTPClientTransport(url),
 };
 
@@ -1057,7 +1177,9 @@ export function createRootsAwareBridgeClient(client: Client): RootsAwareClient {
     callTool: (request, roots) =>
       enqueue(async () => {
         if (roots) await applyRootsNow(roots);
-        return client.callTool(request);
+        return client.callTool(request, undefined, {
+          timeout: mcpRequestTimeoutMs(request.arguments),
+        });
       }),
     close: () => client.close(),
     applyRoots: (dirs) => enqueue(() => applyRootsNow(dirs)),
@@ -1091,7 +1213,17 @@ export async function runBridge(port = resolveSessionPort()): Promise<void> {
   logBridgeMessage("Connected to chrome-devtools-mcp");
 
   const sessionName = resolveSessionName();
-  const server = createBridgeServer(bridgeClient, sessionName);
+  const idleTimeoutMs = resolveIdleTimeoutMs();
+  const idle =
+    idleTimeoutMs > 0
+      ? createIdleTracker(idleTimeoutMs, () => {
+          logBridgeMessage(
+            `No activity for ${idleTimeoutMs}ms (${IDLE_TIMEOUT_ENV}); shutting down`,
+          );
+          void shutdown();
+        })
+      : undefined;
+  const server = createBridgeServer(bridgeClient, sessionName, idle);
   server.on("error", (error: NodeJS.ErrnoException) => {
     handleBridgeServerError(error, port);
   });
@@ -1109,6 +1241,19 @@ export async function runBridge(port = resolveSessionPort()): Promise<void> {
     await closeServer(server);
     await closeBridgeTransport(bridgeTransport);
     process.exit(0);
+  };
+
+  // Once a stdio chrome-devtools-mcp (local or proxy) is gone - crashed,
+  // killed, or closed its stdio - the bridge can only answer 503, and nothing
+  // else ends a detached process, so exit instead of lingering. The next
+  // command starts a fresh bridge, as `ensureBridge` already did for one left
+  // unhealthy. A direct Streamable HTTP transport reports close only when we
+  // close it. Our own shutdown closes the transport too; `shuttingDown` keeps
+  // that from logging.
+  client.onclose = () => {
+    if (shuttingDown) return;
+    logBridgeMessage("chrome-devtools-mcp connection closed; shutting down");
+    void shutdown();
   };
 
   // Kill our entire process group on exit so chrome-devtools-mcp children

@@ -8,7 +8,16 @@ import {
   stopBridge,
 } from "./client.js";
 import { getCurrentGeneration } from "./generation.js";
-import { readStdin, runScript, wrapJsExpression } from "./run.js";
+import {
+  NAVIGATION_TIMEOUT_ENV,
+  parseNavigationTimeoutMs,
+} from "./navigation-timeout.js";
+import {
+  readStdin,
+  runScript,
+  waitForDuration,
+  wrapJsExpression,
+} from "./run.js";
 
 export { wrapJsExpression };
 import {
@@ -21,7 +30,7 @@ import {
 import { getSuggestions } from "./suggestions.js";
 import { installHooksOrThrow } from "./hooks.js";
 import { parsePagesList } from "./pages.js";
-import { overlaySessionSelected } from "./selected-page.js";
+import { CONTEXT_NAME, overlaySessionSelected } from "./selected-page.js";
 import { resolveOutputPath } from "./paths.js";
 import { VERSION } from "./version.js";
 import {
@@ -44,9 +53,9 @@ export type MainOptions = {
 };
 
 export const TOP_HELP = `usage: chrome-devtools-axi [command] [args] [flags]
-commands[35]:
+commands[36]:
   open <url>, snapshot, screenshot <path>, click @<uid>, fill @<uid> <text>,
-  type <text>, press <key>, scroll <dir>, back, wait <ms|text>, eval <js>,
+  type <text>, press <key>, scroll <dir>, back, reload, wait <ms|text>, eval <js>,
   run,
   hover @<uid>, drag @<from> @<to>, fillform @<uid>=<val>..., dialog <action>,
   upload @<uid> <path>, pages, newpage <url>, selectpage <id>, closepage <id>,
@@ -58,6 +67,8 @@ flags[2]:
   --help, -v/-V/--version
 
 environment:
+  CHROME_DEVTOOLS_AXI_DESCRIPTION   Override the home description (default: built-in description).
+                                    Set to an empty string to omit the description line.
   CHROME_DEVTOOLS_AXI_AUTO_CONNECT  Set to 1 to connect to the user's running Chrome (144+)
                                     via chrome://inspect/#remote-debugging instead of launching
                                     a new browser. Requires remote debugging enabled in Chrome.
@@ -66,6 +77,16 @@ environment:
                                     attaches to, and which one is launched in the default and
                                     USER_DATA_DIR modes. Ignored with CHROME_DEVTOOLS_AXI_BROWSER_URL.
   CHROME_DEVTOOLS_AXI_HEADED        Set to 1 to run Chrome in headed (visible) mode
+  CHROME_DEVTOOLS_AXI_EXECUTABLE_PATH
+                                    Chrome binary to launch instead of the installed Chrome
+                                    (chrome-devtools-mcp --executablePath). Launch modes only;
+                                    ignored with AUTO_CONNECT and BROWSER_URL. Takes precedence
+                                    over CHROME_DEVTOOLS_AXI_CHANNEL for launched browsers. Use a
+                                    Chrome for Testing build so launched browsers never share the
+                                    installed Chrome's macOS bundle id (which lets LaunchServices
+                                    route the user's clicked links into a windowless headless
+                                    instance).
+                                    e.g. "$HOME/.cache/puppeteer/chrome/mac_arm-155.0.8059.39/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
   CHROME_DEVTOOLS_AXI_CHROME_ARGS   Whitespace-separated Chrome flags forwarded to the browser
                                     (no shell-style quoting; flags with spaces are not supported)
                                     e.g. "--enable-gpu --ignore-gpu-blocklist"
@@ -82,7 +103,9 @@ environment:
                                     e.g. "http://127.0.0.1:9222" or "wss://cluster.example/launch"
   CHROME_DEVTOOLS_AXI_WS_HEADERS    JSON headers for ws(s):// endpoints (only with BROWSER_URL=wss?://)
                                     e.g. '{"Authorization":"Bearer token"}'
-  CHROME_DEVTOOLS_AXI_USER_DATA_DIR Persistent Chrome profile directory (skips --isolated mode)
+  CHROME_DEVTOOLS_AXI_USER_DATA_DIR Persistent Chrome profile directory (skips --isolated mode).
+                                    With AUTO_CONNECT=1, selects the running Chrome profile to
+                                    attach to (e.g. Flatpak or non-default profile directories).
                                     e.g. "/path/to/.chrome-profile"
   CHROME_DEVTOOLS_AXI_MCP_PATH      Absolute path to a chrome-devtools-mcp script. When set
                                     without a shared URL, the bridge spawns 'node $MCP_PATH'
@@ -100,6 +123,14 @@ environment:
                                     If unset or blank, the bridge uses standalone stdio mode.
   CHROME_DEVTOOLS_AXI_BRIDGE_TIMEOUT_MS
                                     Bridge readiness deadline in ms (default: 30000, min: 1000)
+  CHROME_DEVTOOLS_AXI_NAVIGATION_TIMEOUT_MS
+                                    Default navigation timeout in ms for open and newpage
+                                    (positive integer). --timeout wins.
+                                    Unset: chrome-devtools-mcp's 10000 ms default.
+  CHROME_DEVTOOLS_AXI_IDLE_TIMEOUT_MS
+                                    Opt-in: a bridge started with this set stops itself after
+                                    this many ms with no commands (min: 1000). Unset or 0: the
+                                    bridge runs until 'stop' (default).
 
 gpu:
   Headless Chrome cannot access hardware GPU on most Linux systems.
@@ -114,7 +145,7 @@ tips:
 `;
 
 const COMMAND_HELP: Record<string, string> = {
-  open: `usage: chrome-devtools-axi open <url> [--full]
+  open: `usage: chrome-devtools-axi open <url> [--full] [--timeout <ms>]
 Navigate to a URL and capture an accessibility snapshot.
 
 args:
@@ -122,10 +153,12 @@ args:
 
 flags:
   --full  Show complete snapshot without truncation
+  --timeout <ms>  Navigation timeout in ms (default: 10000; env: CHROME_DEVTOOLS_AXI_NAVIGATION_TIMEOUT_MS)
 
 examples:
   chrome-devtools-axi open https://example.com
-  chrome-devtools-axi open https://example.com --full`,
+  chrome-devtools-axi open https://example.com --full
+  chrome-devtools-axi open https://example.com --timeout 60000`,
 
   screenshot: `usage: chrome-devtools-axi screenshot <path> [--uid @<uid>] [--full-page] [--format png|jpeg|webp]
 Save a screenshot to a file.
@@ -203,7 +236,10 @@ examples:
   chrome-devtools-axi type "search query" --full`,
 
   press: `usage: chrome-devtools-axi press <key> [--full]
-Press a keyboard key.
+Press a keyboard key in the page via CDP Input.dispatchKeyEvent.
+Browser shortcuts such as Meta+R, Ctrl+R, and Meta+L are not delivered as
+browser commands. Use \`chrome-devtools-axi reload\` to refresh the page,
+or \`chrome-devtools-axi eval '() => location.reload()'\`.
 
 args:
   <key>  Key name, e.g. Enter, Tab, Escape, ArrowDown (required)
@@ -237,6 +273,16 @@ flags:
 examples:
   chrome-devtools-axi back
   chrome-devtools-axi back --full`,
+
+  reload: `usage: chrome-devtools-axi reload [--full]
+Reload the selected page and snapshot.
+
+flags:
+  --full  Show complete snapshot without truncation
+
+examples:
+  chrome-devtools-axi reload
+  chrome-devtools-axi reload --full`,
 
   wait: `usage: chrome-devtools-axi wait <ms|text>
 Wait for a duration or for text to appear on the page.
@@ -326,7 +372,7 @@ List all open pages/tabs in the browser.
 examples:
   chrome-devtools-axi pages`,
 
-  newpage: `usage: chrome-devtools-axi newpage <url> [--background] [--full]
+  newpage: `usage: chrome-devtools-axi newpage <url> [--background] [--context <name>] [--full] [--no-snapshot] [--timeout <ms>]
 Open a new tab and navigate to a URL.
 
 args:
@@ -334,13 +380,22 @@ args:
 
 flags:
   --background  Open in background without bringing to front
+  --context <name>  Open in a separate browser context with its own cookies and
+                    storage; tabs given the same name share one while the
+                    bridge runs. Name: 1-64 chars from [A-Za-z0-9._-],
+                    not starting with -
   --full        Show complete snapshot without truncation
+  --no-snapshot  Show page metadata without snapshot or snapshot-derived help
+                 (takes precedence over --full)
+  --timeout <ms>  Navigation timeout in ms (default: 10000; env: CHROME_DEVTOOLS_AXI_NAVIGATION_TIMEOUT_MS)
 
 examples:
   chrome-devtools-axi newpage https://example.com
-  chrome-devtools-axi newpage https://example.com --background`,
+  chrome-devtools-axi newpage https://example.com --background
+  chrome-devtools-axi newpage https://example.com --context signed-out
+  chrome-devtools-axi newpage https://example.com --timeout 60000`,
 
-  selectpage: `usage: chrome-devtools-axi selectpage <id> [--full]
+  selectpage: `usage: chrome-devtools-axi selectpage <id> [--full] [--no-snapshot]
 Switch to a tab by page ID.
 
 args:
@@ -348,6 +403,8 @@ args:
 
 flags:
   --full  Show complete snapshot without truncation
+  --no-snapshot  Show page metadata without snapshot or snapshot-derived help
+                 (takes precedence over --full)
 
 examples:
   chrome-devtools-axi selectpage 1`,
@@ -362,7 +419,8 @@ examples:
   chrome-devtools-axi closepage 2`,
 
   resize: `usage: chrome-devtools-axi resize <width> <height>
-Resize the browser viewport.
+Resize the browser viewport. Fails, naming the actual size, when the page's
+viewport does not reach the requested size; use \`emulate --viewport\` then.
 
 args:
   <width>   Width in pixels (required)
@@ -627,6 +685,21 @@ export function formatScreenshotOutput(filePath: string): string {
   return encode({ screenshot: filePath });
 }
 
+function parseScreenshotOutputPath(result: string): string {
+  // Assumes upstream writes its Saved line before caller- or page-controlled text;
+  // otherwise a page-controlled line could be reported as the path.
+  const match = result.match(
+    /(?:^|\n)Saved screenshot to ([\s\S]+?\.(?:png|jpeg|webp))\.(?=\s*$|\s*\nEmulating )/,
+  );
+  if (!match) {
+    throw new CdpError(
+      "chrome-devtools-mcp did not report a saved screenshot path",
+      "BROWSER_ERROR",
+    );
+  }
+  return match[1];
+}
+
 /** Format raw MCP text result as AXI output: labeled block + truncation + suggestions. */
 export function formatMcpResult(
   label: string,
@@ -859,6 +932,75 @@ function splitFullFlag(args: string[]): { args: string[]; full: boolean } {
   };
 }
 
+/**
+ * The navigation `timeout` tool argument, or nothing when the caller did not
+ * opt in. An explicit `--timeout` value wins over
+ * `CHROME_DEVTOOLS_AXI_NAVIGATION_TIMEOUT_MS`; an invalid value from either is
+ * a usage error rather than a silent fallback to the 10s default.
+ */
+function navigationTimeoutArgs(flagValue?: string): { timeout?: number } {
+  const fromFlag = flagValue !== undefined;
+  const raw = fromFlag ? flagValue : process.env[NAVIGATION_TIMEOUT_ENV];
+  if (!fromFlag && (raw === undefined || raw.trim() === "")) return {};
+  const timeout = parseNavigationTimeoutMs(raw);
+  if (timeout === null) {
+    throw new CdpError(
+      fromFlag
+        ? `Invalid --timeout: ${JSON.stringify(raw)}`
+        : `Invalid ${NAVIGATION_TIMEOUT_ENV}: ${JSON.stringify(raw)}`,
+      "VALIDATION_ERROR",
+      [
+        "Pass a positive integer number of milliseconds, e.g. `--timeout 60000`",
+      ],
+    );
+  }
+  return { timeout };
+}
+
+/**
+ * Pull `--timeout <ms>` out of a navigation command's args and resolve the
+ * tool's `timeout` argument (the flag, else the environment default, else
+ * nothing). Callers must have passed `validateCommandFlags`, which skips the
+ * flag's value when scanning for unknown flags.
+ */
+function splitTimeoutFlag(
+  command: string,
+  args: string[],
+): { args: string[]; timeoutArgs: { timeout?: number } } {
+  const split = splitValueFlag(command, args, "--timeout");
+  return {
+    args: split.args,
+    timeoutArgs: navigationTimeoutArgs(split.value),
+  };
+}
+
+/**
+ * Remove a flag that takes a value, such as `--context <name>`, from `args`.
+ * `value` is undefined when the flag is absent. Callers must have passed
+ * `validateCommandFlags`, which skips the value when scanning for unknown
+ * flags.
+ */
+function splitValueFlag(
+  command: string,
+  args: string[],
+  flag: string,
+): { args: string[]; value?: string } {
+  const index = args.indexOf(flag);
+  if (index === -1) return { args };
+  if (args.filter((arg) => arg === flag).length > 1) {
+    throw new CdpError(`${flag} may only be given once`, "VALIDATION_ERROR", [
+      `Run \`chrome-devtools-axi ${command} --help\` to see valid flags`,
+    ]);
+  }
+  const value = args[index + 1];
+  if (value === undefined) {
+    throw new CdpError(`Missing value for ${flag}`, "VALIDATION_ERROR", [
+      `Run \`chrome-devtools-axi ${command} --help\` to see valid flags`,
+    ]);
+  }
+  return { args: [...args.slice(0, index), ...args.slice(index + 2)], value };
+}
+
 function trimSingleTrailingNewline(text: string): string {
   return text.endsWith("\n") ? text.slice(0, -1) : text;
 }
@@ -870,8 +1012,17 @@ function wrapsRawStdout(argv: string[] | undefined): boolean {
 function wrapStdout(
   stdout: CliStdout | undefined,
   argv: string[] | undefined,
+  omitHomeDescription = false,
 ): CliStdout | undefined {
   const target = stdout ?? process.stdout;
+  if (omitHomeDescription) {
+    return {
+      write(chunk: string) {
+        // axi-sdk-js always emits a description field, even for an empty string.
+        return target.write(chunk.replace(/^description: ""\n/m, ""));
+      },
+    };
+  }
   if (!wrapsRawStdout(argv)) {
     return stdout;
   }
@@ -924,6 +1075,7 @@ function formatPageOutput(
   command: string,
   url?: string,
   full = false,
+  noSnapshot = false,
 ): string {
   const title = extractTitle(snapshot);
   const refs = countRefs(snapshot);
@@ -936,6 +1088,7 @@ function formatPageOutput(
   if (url) page.url = url;
   page.refs = refs;
   blocks.push(encode({ page }));
+  if (noSnapshot) return renderOutput(blocks);
 
   // Truncate snapshot
   const tr = truncateSnapshot(snapshot, full);
@@ -1029,14 +1182,16 @@ async function callWithSnapshot(
   return stampFresh();
 }
 
+// evaluate_script invokes its payload, so each entry must be a callable.
 const SCROLL_FUNCTIONS: Record<string, string> = {
-  up: "window.scrollBy(0, -500)",
-  down: "window.scrollBy(0, 500)",
-  top: "window.scrollTo(0, 0)",
-  bottom: "window.scrollTo(0, document.body.scrollHeight)",
+  up: "() => window.scrollBy(0, -500)",
+  down: "() => window.scrollBy(0, 500)",
+  top: "() => window.scrollTo(0, 0)",
+  bottom: "() => window.scrollTo(0, document.body.scrollHeight)",
 };
 
-async function handleOpen(args: string[], full: boolean): Promise<string> {
+async function handleOpen(rawArgs: string[], full: boolean): Promise<string> {
+  const { args, timeoutArgs } = splitTimeoutFlag("open", rawArgs);
   const url = args[0];
   if (!url) {
     throw new CdpError("Missing URL", "VALIDATION_ERROR", [
@@ -1045,12 +1200,12 @@ async function handleOpen(args: string[], full: boolean): Promise<string> {
   }
 
   try {
-    await callTool("navigate_page", { type: "url", url });
+    await callTool("navigate_page", { type: "url", url, ...timeoutArgs });
   } catch (error) {
     if (!isRecoverableOpenError(error)) {
       throw error;
     }
-    await callTool("new_page", { url });
+    await callTool("new_page", { url, ...timeoutArgs });
   }
   const snapshot = await stampFresh();
   return formatPageOutput(snapshot, "open", url, full);
@@ -1075,8 +1230,8 @@ async function handleScreenshot(args: string[]): Promise<string> {
   if (parsed.fullPage) toolArgs.fullPage = true;
   if (parsed.format) toolArgs.format = parsed.format;
 
-  await callTool("take_screenshot", toolArgs);
-  return formatScreenshotOutput(filePath);
+  const result = await callTool("take_screenshot", toolArgs);
+  return formatScreenshotOutput(parseScreenshotOutputPath(result));
 }
 
 async function handleClick(args: string[], full: boolean): Promise<string> {
@@ -1159,6 +1314,12 @@ async function handleBack(full: boolean): Promise<string> {
   return formatPageOutput(snapshot, "back", undefined, full);
 }
 
+async function handleReload(full: boolean): Promise<string> {
+  await callTool("navigate_page", { type: "reload" });
+  const snapshot = await stampFresh();
+  return formatPageOutput(snapshot, "reload", undefined, full);
+}
+
 async function handleWait(args: string[]): Promise<string> {
   const target = args[0];
   if (!target) {
@@ -1174,9 +1335,7 @@ async function handleWait(args: string[]): Promise<string> {
 
   const isNumeric = /^\d+$/.test(target);
   if (isNumeric) {
-    await callTool("evaluate_script", {
-      function: `new Promise(r => setTimeout(r, ${target}))`,
-    });
+    await waitForDuration(callTool, Number(target));
   } else {
     await callTool("wait_for", { text: [target] });
   }
@@ -1263,7 +1422,27 @@ async function handlePages(): Promise<string> {
   return renderOutput(blocks);
 }
 
-async function handleNewPage(args: string[], full: boolean): Promise<string> {
+async function handleNewPage(
+  rawArgs: string[],
+  full: boolean,
+): Promise<string> {
+  const timeoutSplit = splitTimeoutFlag("newpage", rawArgs);
+  const { timeoutArgs } = timeoutSplit;
+  const { args, value: context } = splitValueFlag(
+    "newpage",
+    timeoutSplit.args,
+    "--context",
+  );
+  if (context !== undefined && !new RegExp(`^${CONTEXT_NAME}$`).test(context)) {
+    throw new CdpError(
+      `Invalid --context "${context}": use 1-64 chars from [A-Za-z0-9._-], not starting with -`,
+      "VALIDATION_ERROR",
+      [
+        "Run `chrome-devtools-axi newpage https://example.com --context login-b` to open a tab in a separate context",
+      ],
+    );
+  }
+  const noSnapshot = args.includes("--no-snapshot");
   const url = args.filter((a) => !a.startsWith("--"))[0];
   if (!url) {
     throw new CdpError("Missing URL", "VALIDATION_ERROR", [
@@ -1271,18 +1450,20 @@ async function handleNewPage(args: string[], full: boolean): Promise<string> {
     ]);
   }
   const background = args.includes("--background");
-  const toolArgs: Record<string, unknown> = { url };
+  const toolArgs: Record<string, unknown> = { url, ...timeoutArgs };
   if (background) toolArgs.background = true;
+  if (context !== undefined) toolArgs.isolatedContext = context;
   await callTool("new_page", toolArgs);
   const snapshot = await stampFresh();
-  return formatPageOutput(snapshot, "newpage", url, full);
+  return formatPageOutput(snapshot, "newpage", url, full, noSnapshot);
 }
 
 async function handleSelectPage(
   args: string[],
   full: boolean,
 ): Promise<string> {
-  const id = args[0];
+  const noSnapshot = args.includes("--no-snapshot");
+  const id = args.filter((arg) => arg !== "--no-snapshot")[0];
   if (!id) {
     throw new CdpError("Missing page ID", "VALIDATION_ERROR", [
       "Run `chrome-devtools-axi selectpage <id>` — get ID from `pages` command",
@@ -1296,7 +1477,7 @@ async function handleSelectPage(
   }
   await callTool("select_page", { pageId });
   const snapshot = await stampFresh();
-  return formatPageOutput(snapshot, "selectpage", undefined, full);
+  return formatPageOutput(snapshot, "selectpage", undefined, full, noSnapshot);
 }
 
 async function handleClosePage(args: string[]): Promise<string> {
@@ -1346,6 +1527,31 @@ async function handleResize(args: string[]): Promise<string> {
     ]);
   }
   await callTool("resize_page", { width, height });
+  // resize_page sizes the window, which settles asynchronously and which an
+  // emulated viewport, page zoom or the window's minimum size can leave
+  // without effect; report what the page actually got.
+  const [actualWidth, actualHeight] = JSON.parse(
+    parseEvalResult(
+      await callTool("evaluate_script", {
+        function: `async () => {
+  const end = Date.now() + 1000;
+  while ((innerWidth !== ${width} || innerHeight !== ${height}) && Date.now() < end) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return [innerWidth, innerHeight];
+}`,
+      }),
+    ),
+  );
+  if (actualWidth !== width || actualHeight !== height) {
+    throw new CdpError(
+      `Viewport is ${actualWidth}x${actualHeight}, not the requested ${width}x${height} (an emulated viewport, page zoom or the window's minimum size can hold it)`,
+      "BROWSER_ERROR",
+      [
+        `Run \`chrome-devtools-axi emulate --viewport ${width}x${height}x1\` to emulate that viewport size`,
+      ],
+    );
+  }
   return encode({ resized: { width, height } });
 }
 
@@ -1425,7 +1631,10 @@ async function handleUpload(args: string[], full: boolean): Promise<string> {
   }
   const snapshot = await callWithSnapshot("upload_file", {
     uid: await parseUidFresh(uid),
-    filePath,
+    // The bridge (and the chrome-devtools-mcp/Chrome it owns) may run from a
+    // different cwd than this invocation, so a relative path must be resolved
+    // here or Chrome reads the wrong file and the upload silently fails.
+    filePaths: [resolveOutputPath(filePath)],
   });
   return formatPageOutput(snapshot, "upload", undefined, full);
 }
@@ -1660,6 +1869,7 @@ const COMMAND_HANDLERS: Record<string, CommandFn> = {
   press: withFullFlag(handlePress),
   scroll: withFullFlag(handleScroll),
   back: async (args) => handleBack(splitFullFlag(args).full),
+  reload: async (args) => handleReload(splitFullFlag(args).full),
   wait: withoutFullFlag(handleWait),
   eval: withFullFlag(handleEval),
   run: async () => handleRun(),
@@ -1689,7 +1899,7 @@ const COMMAND_HANDLERS: Record<string, CommandFn> = {
 };
 
 const COMMAND_FLAGS: Record<string, readonly string[]> = {
-  open: ["--full"],
+  open: ["--full", "--timeout"],
   screenshot: ["--uid", "--full-page", "--format"],
   snapshot: ["--full"],
   click: ["--full"],
@@ -1698,6 +1908,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   press: ["--full"],
   scroll: ["--full"],
   back: ["--full"],
+  reload: ["--full"],
   wait: [],
   eval: ["--full"],
   run: [],
@@ -1707,8 +1918,14 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   dialog: [],
   upload: ["--full"],
   pages: [],
-  newpage: ["--background", "--full"],
-  selectpage: ["--full"],
+  newpage: [
+    "--background",
+    "--context",
+    "--full",
+    "--no-snapshot",
+    "--timeout",
+  ],
+  selectpage: ["--full", "--no-snapshot"],
   closepage: [],
   resize: [],
   emulate: [
@@ -1734,6 +1951,8 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
 };
 
 const COMMAND_VALUE_FLAGS: Partial<Record<string, readonly string[]>> = {
+  open: ["--timeout"],
+  newpage: ["--context", "--timeout"],
   screenshot: ["--uid", "--format"],
   emulate: COMMAND_FLAGS.emulate,
   console: COMMAND_FLAGS.console,
@@ -1784,12 +2003,18 @@ export async function main(
   const requestedArgv = resolveArgv(normalized.argv);
   const homeFull = shouldRenderFullHome(requestedArgv);
   const argv = homeFull ? [] : normalized.argv;
-  const stdout = wrapStdout(normalized.stdout, argv);
+  const description =
+    process.env.CHROME_DEVTOOLS_AXI_DESCRIPTION ?? HOME_DESCRIPTION;
+  const stdout = wrapStdout(
+    normalized.stdout,
+    argv,
+    description === "" && (homeFull || requestedArgv.length === 0),
+  );
 
   await runAxiCli({
     ...(argv ? { argv } : {}),
     ...(stdout ? { stdout } : {}),
-    description: HOME_DESCRIPTION,
+    description,
     version: VERSION,
     topLevelHelp: TOP_HELP,
     home: async (args) => handleHome(homeFull || splitFullFlag(args).full),
