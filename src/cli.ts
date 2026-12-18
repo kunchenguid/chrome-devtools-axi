@@ -1475,7 +1475,7 @@ async function handleSelectPage(
       "Run `chrome-devtools-axi pages` to list available page IDs",
     ]);
   }
-  await callTool("select_page", { pageId });
+  await callTool("select_page", { pageId, bringToFront: true });
   const snapshot = await stampFresh();
   return formatPageOutput(snapshot, "selectpage", undefined, full, noSnapshot);
 }
