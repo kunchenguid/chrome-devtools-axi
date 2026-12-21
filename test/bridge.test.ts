@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { IncomingMessage, ServerResponse, request } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
 import {
@@ -73,6 +73,15 @@ function reconnectResponseBody(): string {
     "Error: No page found",
   ].join("\n");
 }
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    execSync: vi.fn(actual.execSync),
+    execFileSync: vi.fn(actual.execFileSync),
+  };
+});
 
 describe("extractToolText", () => {
   it("joins text blocks and ignores non-text content", () => {
@@ -577,6 +586,15 @@ describe("resolveTransportSpec", () => {
     }
   });
 
+  it("requests a hidden console for the npm prefix probe", () => {
+    vi.mocked(execSync).mockReturnValueOnce("");
+    expect(detectGlobalMcpPath()).toBeNull();
+    expect(execSync).toHaveBeenCalledWith(
+      "npm prefix -g",
+      expect.objectContaining({ windowsHide: true }),
+    );
+  });
+
   it("defaults to spawning via npx when MCP_PATH is unset and auto-detection finds nothing", () => {
     // Inject a probe that simulates "no global chrome-devtools-mcp" so the
     // test outcome doesn't depend on the host machine's npm install state.
@@ -640,6 +658,11 @@ describe("resolveTransportSpec", () => {
       process.env.CHROME_DEVTOOLS_AXI_USER_DATA_DIR = "/local/profile";
 
       const spec = resolveTransportSpec();
+      expect(execFileSync).toHaveBeenCalledWith(
+        process.execPath,
+        [process.env.CHROME_DEVTOOLS_AXI_MCP_PATH, "--help"],
+        expect.objectContaining({ windowsHide: true }),
+      );
       const output = execFileSync(spec.command, spec.args, {
         encoding: "utf8",
       });

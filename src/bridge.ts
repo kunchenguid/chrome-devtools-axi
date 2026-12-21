@@ -840,6 +840,7 @@ const DEFAULT_MCP_PATH_PROBE: McpPathProbe = {
       return execSync("npm prefix -g", {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
       }).trim();
     } catch {
       return null;
@@ -939,6 +940,7 @@ export function resolveTransportSpec(
       help = execFileSync(process.execPath, [explicitPath, "--help"], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
         timeout: 5_000,
         killSignal: "SIGKILL",
       });
