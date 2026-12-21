@@ -1,3 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AxiError } from "axi-sdk-js";
 
@@ -665,6 +669,28 @@ describe("createPageHelper", () => {
 // --- 5. Script runner executes script content and only exposes script stdout ---
 
 describe("runScript", () => {
+  it("loads scripts when the temporary directory contains a #", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cda-#-"));
+    try {
+      // Use Node's ESM loader because Vitest rewrites dynamic imports.
+      const cli = join(import.meta.dirname, "../bin/chrome-devtools-axi.ts");
+      const result = spawnSync(
+        process.execPath,
+        ["--import", "tsx", cli, "run"],
+        {
+          input: 'console.log("a|b > c")',
+          encoding: "utf8",
+          env: { ...process.env, TMPDIR: dir, TEMP: dir },
+          timeout: 20_000,
+        },
+      );
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toBe("a|b > c\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it("captures script console.log output", async () => {
     const result = await runScript(
       `console.log("hello from script");`,
