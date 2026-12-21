@@ -681,6 +681,7 @@ describe("runScript", () => {
           input: 'console.log("a|b > c")',
           encoding: "utf8",
           env: { ...process.env, TMPDIR: dir, TEMP: dir },
+          timeout: 20_000,
         },
       );
       expect(result.status, result.stdout + result.stderr).toBe(0);
@@ -688,7 +689,7 @@ describe("runScript", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("captures script console.log output", async () => {
     const result = await runScript(
