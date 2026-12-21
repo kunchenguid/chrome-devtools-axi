@@ -237,7 +237,9 @@ chrome-devtools-axi newpage https://example.com --context signed-out
 
 Page-scoped tools require a selected page. `pages` only lists tabs and never changes the selection. `selectpage` sets it. `newpage` (and `open` when it has to create a tab) selects the tab chrome-devtools-mcp reports as selected in its own listing, which is the tab it just created, even when that URL is already open in another tab or changed while loading; a title continuation, no marked row, more than one `[selected]` line anywhere in the listing, a repeated `## Pages` section or page id, or chrome-devtools-mcp's note that it moved its selection off a closed tab leaves the selection unset, and the next page-scoped command fails until `selectpage`. The selected column in `pages` is AXI's selection, not the MCP `[selected]` marker. Closing the selected tab clears it. There is no automatic retarget onto another tab.
 
-If the browser reconnects in process, every page id is reissued and the selection is dropped. A command that named a page fails instead of running against a new id. `open` then creates a new tab rather than restoring the previous one. If a selected tab is already gone, the command instead fails with a page-unavailable error and clears that selection.
+If the browser reconnects in process, every page id is reissued and the selection is dropped. A command that named a page fails instead of running against a new id. By default, `open` then creates a new tab rather than restoring the previous one. If a selected tab is already gone, the command instead fails with a page-unavailable error and clears that selection.
+
+Set `CHROME_DEVTOOLS_AXI_NO_NEW_PAGE=1` to prevent `open` and `page.open()` in `run` from automatically creating a tab. This can help when a browser has multiple profiles and a new tab could open in the wrong one. If no page is selected, use `pages` and `selectpage <id>` to choose a tab, or `newpage <url>` to create one explicitly.
 
 ### Emulation
 

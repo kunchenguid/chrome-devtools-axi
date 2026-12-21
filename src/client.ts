@@ -14,7 +14,7 @@ import {
   resolveBridgeScript,
 } from "./bridge-script.js";
 import { callRequestTimeoutMs } from "./navigation-timeout.js";
-import { needsPageId } from "./pages.js";
+import { firstPageCommand, needsPageId } from "./pages.js";
 import {
   clearSelectedPageId,
   getSelectedPageId,
@@ -709,7 +709,7 @@ function resolveSelectedPageId(reconnected: boolean): number {
   if (pageId === null) {
     if (reconnected) throw pageIdentityClearedError();
     throw new CdpError("No page is currently selected", "BROWSER_ERROR", [
-      "Run `chrome-devtools-axi open <url>` to open a page",
+      `Run \`${firstPageCommand()}\` to open a page`,
       "Run `chrome-devtools-axi pages` to list tabs",
       "Run `chrome-devtools-axi selectpage <id>` to select a tab",
     ]);
@@ -829,7 +829,7 @@ function missingPageError(pageId: number | null): CdpError {
     "BROWSER_ERROR",
     [
       "Run `chrome-devtools-axi pages` to list the remaining tabs",
-      "Run `chrome-devtools-axi selectpage <id>` to select a tab, or `chrome-devtools-axi open <url>` to open one",
+      `Run \`chrome-devtools-axi selectpage <id>\` to select a tab, or \`${firstPageCommand()}\` to open one`,
     ],
   );
 }
@@ -853,7 +853,7 @@ function pageIdentityChangedError(): CdpError {
  * sent to a wrong tab and there is nothing to retarget — the caller just has
  * to re-select. Keeps the `BROWSER_ERROR` code and the "no page" clause of the
  * plain no-selection message so `open`'s existing recovery still applies (it
- * creates a new tab; see AGENTS.md).
+ * creates a new tab by default; see AGENTS.md).
  *
  * Exported so the `open` / `page.open` recovery tests build their rejection
  * from the message this ships rather than a copy of it, which is what makes
@@ -874,7 +874,7 @@ export function mapErrorMessage(message: string): CdpError {
   if (isMissingPageError(message)) return missingPageError(null);
   if (message.includes("ECONNREFUSED") || message.includes("ECONNRESET")) {
     return new CdpError("Bridge is not running", "BRIDGE_NOT_READY", [
-      "Run `chrome-devtools-axi open <url>` — the bridge starts automatically",
+      `Run \`${firstPageCommand()}\` — the bridge starts automatically`,
     ]);
   }
   if (

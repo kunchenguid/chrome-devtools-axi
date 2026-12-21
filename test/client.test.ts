@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
@@ -20,6 +20,8 @@ import {
   type BridgeClient,
 } from "../src/bridge.js";
 import { AMBIENT_REQUEST_HEADER } from "../src/bridge-script.js";
+import { main } from "../src/cli.js";
+import { createPageHelper } from "../src/run.js";
 import { setSelectedPageId } from "../src/selected-page.js";
 import {
   buildBridgeEarlyExitError,
@@ -879,6 +881,45 @@ describe("callTool pageId routing", () => {
         listPages: "## Pages\n1: https://example.com/ [selected]",
       },
     );
+  });
+
+  it("keeps open and page.open on selected tabs when automatic creation is disabled", async () => {
+    const previousExitCode = process.exitCode;
+    vi.stubEnv("CHROME_DEVTOOLS_AXI_NO_NEW_PAGE", "1");
+    try {
+      await withFakeBridge(
+        async (fake) => {
+          const write = vi.fn();
+          const url = "about:blank";
+          await main({ argv: ["open", url], stdout: { write } });
+          const output = write.mock.calls.map(([chunk]) => chunk).join("");
+          expect(process.exitCode).toBe(1);
+          expect(output).toContain("No page is currently selected");
+          expect(output).toContain("selectpage <id>");
+          expect(output).toContain("newpage <url>");
+          const page = createPageHelper(callTool);
+          await expect(page.open(url)).rejects.toMatchObject({
+            code: "BROWSER_ERROR",
+            message: "No page is currently selected",
+          });
+          expect(fake.calls).toEqual([]);
+
+          process.exitCode = undefined;
+          await main({ argv: ["newpage", url], stdout: { write } });
+          await page.open(url);
+          expect(process.exitCode).toBeUndefined();
+          expect(fake.calls[0]).toEqual({ name: "new_page", args: { url } });
+          expect(fake.calls).toContainEqual({
+            name: "navigate_page",
+            args: { type: "url", url, pageId: 7 },
+          });
+        },
+        { toolResults: { new_page: "## Pages\n7: about:blank [selected]" } },
+      );
+    } finally {
+      process.exitCode = previousExitCode;
+      vi.unstubAllEnvs();
+    }
   });
 
   it("does not inject pageId for list_pages / new_page / select_page / close_page", async () => {

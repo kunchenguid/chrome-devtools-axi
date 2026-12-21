@@ -15,6 +15,17 @@ export type PageListEntry = {
   selected: boolean;
 };
 
+/** The caller can reserve tab creation for explicit newpage commands. */
+export function openMayCreatePage(): boolean {
+  return process.env.CHROME_DEVTOOLS_AXI_NO_NEW_PAGE !== "1";
+}
+
+export function firstPageCommand(): string {
+  return openMayCreatePage()
+    ? "chrome-devtools-axi open <url>"
+    : "chrome-devtools-axi newpage <url>";
+}
+
 /**
  * MCP tools AXI wraps that are page-scoped. chrome-devtools-mcp 1.8+ requires
  * `pageId` on these when `--pageIdRouting` is on (the default). Browser-scoped

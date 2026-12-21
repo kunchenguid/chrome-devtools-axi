@@ -493,6 +493,29 @@ describe("main", () => {
     expect(process.exitCode).toBe(2);
   });
 
+  it.each([undefined, "0", "1"])(
+    "handles a dropped selection with CHROME_DEVTOOLS_AXI_NO_NEW_PAGE=%s",
+    async (value) => {
+      vi.stubEnv("CHROME_DEVTOOLS_AXI_NO_NEW_PAGE", value);
+      const write = vi.fn();
+      const error = await reconnectClearedError();
+      callTool.mockRejectedValueOnce(error).mockResolvedValue("");
+
+      await main({ argv: ["open", "about:blank"], stdout: { write } });
+
+      if (value === "1") {
+        expect(callTool).toHaveBeenCalledTimes(1);
+        expect(write.mock.calls[0]?.[0]).toContain(error.message);
+        expect(process.exitCode).toBe(1);
+      } else {
+        expect(callTool).toHaveBeenCalledWith("new_page", {
+          url: "about:blank",
+        });
+        expect(process.exitCode).toBeUndefined();
+      }
+    },
+  );
+
   it("recovers open by creating a page when the browser is not yet connected", async () => {
     const write = vi
       .spyOn(process.stdout, "write")

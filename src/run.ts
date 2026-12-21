@@ -9,6 +9,7 @@ import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CdpError } from "./client.js";
+import { openMayCreatePage } from "./pages.js";
 import { captureFreshSnapshot, parseUidFresh } from "./uid-freshness.js";
 
 type CallTool = (
@@ -126,7 +127,8 @@ function stripSnapshotHeader(text: string): string {
 }
 
 /** Check if an open error is recoverable by falling back to new_page. */
-function isRecoverableOpenError(error: unknown): boolean {
+export function isRecoverableOpenError(error: unknown): boolean {
+  if (!openMayCreatePage()) return false;
   if (!(error instanceof CdpError)) return false;
   if (error.code !== "BROWSER_ERROR") return false;
   return /not connected|session (?:closed|not found)|no page/i.test(
