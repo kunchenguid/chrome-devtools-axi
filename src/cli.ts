@@ -13,6 +13,7 @@ import {
   parseNavigationTimeoutMs,
 } from "./navigation-timeout.js";
 import {
+  isRecoverableOpenError,
   readStdin,
   runScript,
   waitForDuration,
@@ -29,7 +30,7 @@ import {
 } from "./snapshot.js";
 import { getSuggestions } from "./suggestions.js";
 import { installHooksOrThrow } from "./hooks.js";
-import { parsePagesList } from "./pages.js";
+import { firstPageCommand, parsePagesList } from "./pages.js";
 import { CONTEXT_NAME, overlaySessionSelected } from "./selected-page.js";
 import { resolveOutputPath } from "./paths.js";
 import { VERSION } from "./version.js";
@@ -123,6 +124,7 @@ environment:
                                     If unset or blank, the bridge uses standalone stdio mode.
   CHROME_DEVTOOLS_AXI_BRIDGE_TIMEOUT_MS
                                     Bridge readiness deadline in ms (default: 30000, min: 1000)
+  CHROME_DEVTOOLS_AXI_NO_NEW_PAGE   Set to 1 to prevent open and page.open from creating tabs
   CHROME_DEVTOOLS_AXI_NAVIGATION_TIMEOUT_MS
                                     Default navigation timeout in ms for open and newpage
                                     (positive integer). --timeout wins.
@@ -147,6 +149,7 @@ tips:
 const COMMAND_HELP: Record<string, string> = {
   open: `usage: chrome-devtools-axi open <url> [--full] [--timeout <ms>]
 Navigate to a URL and capture an accessibility snapshot.
+Set CHROME_DEVTOOLS_AXI_NO_NEW_PAGE=1 to require a selected tab. Use newpage to create one.
 
 args:
   <url>   URL to navigate to (required)
@@ -316,6 +319,7 @@ examples:
 Execute a JavaScript script from stdin against the current browser session.
 The script gets a global \`page\` object. Only the script's stdout is returned.
 Pipe a script via heredoc or stdin — no file path needed.
+Set CHROME_DEVTOOLS_AXI_NO_NEW_PAGE=1 to require a selected tab for page.open.
 
 script API (available as global \`page\`):
   await page.open(url)              Navigate, returns { url, status }
@@ -1166,14 +1170,6 @@ export async function parseUidFresh(
   return parseUidFreshShared(arg, caller);
 }
 
-function isRecoverableOpenError(error: unknown): error is CdpError {
-  if (!(error instanceof CdpError)) return false;
-  if (error.code !== "BROWSER_ERROR") return false;
-  return /not connected|session (?:closed|not found)|no page/i.test(
-    error.message,
-  );
-}
-
 async function callWithSnapshot(
   name: string,
   args: Record<string, unknown>,
@@ -1794,7 +1790,7 @@ async function handleHome(_full: boolean): Promise<string> {
   if (!result) {
     return renderOutput([
       encode({ browser: "no active session" }),
-      renderHelp(["Run `chrome-devtools-axi open <url>` to start browsing"]),
+      renderHelp([`Run \`${firstPageCommand()}\` to start browsing`]),
     ]);
   }
   const snapshot = stripSnapshotHeader(result);
