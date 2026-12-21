@@ -107,7 +107,7 @@ function isPageSchemeUrl(label: string): boolean {
  * must fold as title text, not exit the page block.
  */
 const MCP_SECTION_HEADER =
-  /^##\s+(Pages|Extension Pages|Extension Service Workers|Third-party developer tools|WebMCP tools)$/;
+  /^##\s+(Pages|Extension Pages|Extension Service Workers|Third-party developer tools|WebMCP tools|Console errors during this call)$/;
 /** `N: rest` or `N:` after trim of MCP `N: ` (title starts with a newline). */
 const PAGE_ID_LINE = /^\d+:(?:\s+|$)/;
 const OPEN_DIALOG_HEADER = /^# Open dialog$/;
