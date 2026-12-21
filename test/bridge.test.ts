@@ -229,6 +229,7 @@ describe("buildTransportArgs", () => {
     expect(args).toEqual([
       "-y",
       "chrome-devtools-mcp@latest",
+      "--experimentalStructuredContent",
       "--isolated",
       "--headless",
       "--chrome-arg=--use-mock-keychain",
@@ -242,6 +243,7 @@ describe("buildTransportArgs", () => {
     expect(args).toEqual([
       "-y",
       "chrome-devtools-mcp@latest",
+      "--experimentalStructuredContent",
       "--isolated",
       "--chrome-arg=--use-mock-keychain",
       "--chrome-arg=--password-store=basic",
