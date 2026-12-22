@@ -107,7 +107,7 @@ function isPageSchemeUrl(label: string): boolean {
  * must fold as title text, not exit the page block.
  */
 const MCP_SECTION_HEADER =
-  /^##\s+(Pages|Extension Pages|Extension Service Workers|Third-party developer tools|WebMCP tools)$/;
+  /^##\s+(Pages|Extension Pages|Extension Service Workers|Third-party developer tools|WebMCP tools|Console errors during this call)$/;
 /** `N: rest` or `N:` after trim of MCP `N: ` (title starts with a newline). */
 const PAGE_ID_LINE = /^\d+:(?:\s+|$)/;
 const OPEN_DIALOG_HEADER = /^# Open dialog$/;
@@ -268,10 +268,9 @@ function followingLinesCompleteTitle(
  * `raw.trim()` turns MCP `N: `
  * (title starts with a newline) into `N:`; that still counts as an
  * incomplete page row so a title like `\n2: Other Tab` folds onto the
- * real id instead of becoming page 2. Continuation lines are kept unless
- * they are known MCP section headers (`## Pages`, `## Extension Pages`,
- * `## Extension Service Workers`, `## Third-party developer tools`,
- * `## WebMCP tools`). Unknown `## ` lines stay in the current page row so
+ * real id instead of becoming page 2. `MCP_SECTION_HEADER` marks section
+ * boundaries, including the console errors MCP 1.17+ can append after the
+ * page list. Unknown `## ` lines stay in the current page row so
  * a title like `Intro\n## Getting started` does not drop `[selected]`.
  * Dialog preamble (`# Open dialog` … `Call handle_dialog…`) is stripped
  * first so a message that forges `## Pages` plus `0: x` cannot merge a

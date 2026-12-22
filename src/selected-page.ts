@@ -129,7 +129,7 @@ export function rememberToolRouting(
 export const CONTEXT_NAME = "[A-Za-z0-9._][A-Za-z0-9._-]{0,63}";
 const MCP_PAGES_HEADER = /^## Pages$/;
 const MCP_OTHER_SECTION =
-  /^##\s+(Extension Pages|Extension Service Workers|Third-party developer tools|WebMCP tools)$/;
+  /^##\s+(Extension Pages|Extension Service Workers|Third-party developer tools|WebMCP tools|Console errors during this call)$/;
 const GENERIC_SCHEME_SLASH_URL = /^[a-z][a-z0-9+.-]*:\/\//i;
 const COLON_ONLY_SCHEME_URL = /^(?:about:|data:|view-source:|blob:)/i;
 const PAGE_ID_LINE = /^(\d+):\s*(.*)$/;

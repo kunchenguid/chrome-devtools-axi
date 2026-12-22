@@ -70,6 +70,19 @@ describe("getCommandHelp", () => {
 });
 
 describe("parsePagesList", () => {
+  it("does not fold console errors into the last page or list them as pages", () => {
+    const dump = [
+      "## Pages",
+      "1: https://example.com/ [selected]",
+      "## Console errors during this call",
+      "Failed to load resource: 404 (Not Found)",
+      "404: https://example.com/missing",
+    ].join("\n");
+    expect(parsePagesList(dump)).toEqual([
+      { id: 1, url: "https://example.com/", selected: true },
+    ]);
+  });
+
   it("parses single page with selected marker", () => {
     const result = parsePagesList(
       "## Pages\n1: https://example.com/ [selected]",

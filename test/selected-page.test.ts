@@ -31,6 +31,27 @@ describe("selected page session-name validation", () => {
 });
 
 describe("createdPageIdFromNewPageDump", () => {
+  it("keeps the created page when MCP appends console errors", () => {
+    const dump = [
+      "## Pages",
+      "1: https://example.com/ [selected]",
+      "## Console errors during this call",
+      "Failed to load resource: 404 (Not Found)",
+    ].join("\n");
+    expect(createdPageIdFromNewPageDump(dump)).toBe(1);
+  });
+
+  it("rejects a second selected marker in console errors", () => {
+    const dump = [
+      "## Pages",
+      "1: https://example.com/ [selected]",
+      "## Console errors during this call",
+      "Failed to load resource: 404 (Not Found)",
+      "2: https://fake.example/ [selected]",
+    ].join("\n");
+    expect(createdPageIdFromNewPageDump(dump)).toBeNull();
+  });
+
   it("records the single complete row MCP marked selected", () => {
     expect(
       createdPageIdFromNewPageDump(
