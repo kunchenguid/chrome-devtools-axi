@@ -14,7 +14,11 @@ import {
   resolveBridgeScript,
 } from "./bridge-script.js";
 import { callRequestTimeoutMs } from "./navigation-timeout.js";
-import { firstPageCommand, needsPageId } from "./pages.js";
+import {
+  FRAME_DEPENDENT_TOOLS,
+  firstPageCommand,
+  needsPageId,
+} from "./pages.js";
 import {
   clearSelectedPageId,
   getSelectedPageId,
@@ -746,6 +750,15 @@ export async function callTool(
 
   try {
     resolved = resolveToolArgs(name, args, notice.pageIdentityChanged);
+    if (
+      FRAME_DEPENDENT_TOOLS.has(name) &&
+      typeof resolved.pageId === "number"
+    ) {
+      await postTool(port, "select_page", {
+        pageId: resolved.pageId,
+        bringToFront: true,
+      });
+    }
     const result = await postTool(port, name, resolved, {
       roots: collectRootDirs(name, resolved),
       timeoutMs: callRequestTimeoutMs(resolved),
