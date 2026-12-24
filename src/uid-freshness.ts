@@ -29,15 +29,26 @@ function throwStaleRef(
   arg: string,
   refGeneration: number | null,
   currentGeneration: number | null,
+  mutations = 0,
 ): never {
   const refRaw = arg.startsWith("@") ? arg.slice(1) : arg;
   const current = currentGeneration ?? "unavailable";
+  const change =
+    mutations > 0
+      ? ` The page changed since the snapshot (${mutations} mutation ${mutations === 1 ? "batch" : "batches"}).`
+      : "";
+  const suggestions = [
+    "Run `chrome-devtools-axi snapshot` to capture current refs, then retry the action",
+  ];
+  if (mutations > 0) {
+    suggestions.push(
+      "If the page keeps changing, use `chrome-devtools-axi press Tab` to navigate without refs. Verify focus before acting.",
+    );
+  }
   throw new CdpError(
-    `Stale ref @${refRaw}: from snapshot generation ${refGeneration}, current is ${current}. Re-snapshot to get fresh refs.`,
+    `Stale ref @${refRaw}: from snapshot generation ${refGeneration}, current is ${current}.${change} Re-snapshot to get fresh refs.`,
     "STALE_REF",
-    [
-      "Run `chrome-devtools-axi snapshot` to capture current refs, then retry the action",
-    ],
+    suggestions,
   );
 }
 
@@ -134,7 +145,8 @@ export async function parseUidFresh(
     throwStaleRef(
       arg,
       parseStampedUid(arg).generation ?? snapshotGeneration,
-      state ? state.generation + state.mutations : null,
+      state?.generation ?? null,
+      state?.mutations,
     );
   }
   return check.uid;
