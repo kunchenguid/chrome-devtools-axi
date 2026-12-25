@@ -126,15 +126,21 @@ describe("parseUidFresh", () => {
   });
 
   it.each(["@g7:237_15", "@237_15"])(
-    "throws STALE_REF when page mutations advance the current ref generation for %s",
+    "reports page changes without inventing a snapshot generation for %s",
     async (ref) => {
       const callTool = vi
         .fn()
         .mockResolvedValue(
-          'Script ran on page and returned:\n```json\n{"generation":7,"mutations":1}\n```',
+          'Script ran on page and returned:\n```json\n{"generation":7,"mutations":3}\n```',
         );
 
       await expect(parseUidFresh(ref, callTool)).rejects.toMatchObject({
+        message: expect.stringContaining(
+          "current is 7. The page changed since the snapshot (3 mutation batches).",
+        ),
+        suggestions: expect.arrayContaining([
+          expect.stringContaining("press Tab"),
+        ]),
         code: "STALE_REF",
       });
     },
