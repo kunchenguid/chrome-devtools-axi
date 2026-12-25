@@ -65,6 +65,18 @@ export const PAGE_SCOPED_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Page-scoped tools that wait for a compositor frame. A background tab in
+ * headed Chrome produces none, so these hang until the 60s MCP timeout while
+ * `take_snapshot` and `evaluate_script` on the same page still succeed
+ * (issue #203). `callTool` brings the page forward through `select_page`
+ * before forwarding one of these.
+ */
+export const FRAME_DEPENDENT_TOOLS: ReadonlySet<string> = new Set([
+  "emulate",
+  "take_screenshot",
+]);
+
+/**
  * True when AXI must supply `pageId` before forwarding `name` to MCP.
  *
  * Skips tools that already carry a numeric `pageId`, and `evaluate_script`

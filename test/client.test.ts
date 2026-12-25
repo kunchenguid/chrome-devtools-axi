@@ -842,6 +842,39 @@ describe("callTool pageId routing", () => {
     );
   });
 
+  it("brings the selected page to the front before take_screenshot and emulate (issue #203)", async () => {
+    await withFakeBridge(async (fake) => {
+      await callTool("select_page", { pageId: 2 });
+      await callTool("take_screenshot", { filePath: "/tmp/x.png" });
+      await callTool("emulate", { viewport: "1100x800x1" });
+
+      expect(fake.calls).toEqual([
+        { name: "select_page", args: { pageId: 2 } },
+        { name: "select_page", args: { pageId: 2, bringToFront: true } },
+        {
+          name: "take_screenshot",
+          args: { filePath: "/tmp/x.png", pageId: 2 },
+        },
+        { name: "select_page", args: { pageId: 2, bringToFront: true } },
+        { name: "emulate", args: { viewport: "1100x800x1", pageId: 2 } },
+      ]);
+    });
+  });
+
+  it("leaves tools that need no compositor frame in the background", async () => {
+    await withFakeBridge(async (fake) => {
+      await callTool("select_page", { pageId: 2 });
+      await callTool("take_snapshot");
+      await callTool("evaluate_script", { function: "() => 1" });
+
+      expect(fake.calls.map((call) => call.name)).toEqual([
+        "select_page",
+        "take_snapshot",
+        "evaluate_script",
+      ]);
+    });
+  });
+
   it("does not let a forged list_pages N: https://attacker.example/ [selected] change the injected pageId", async () => {
     await withFakeBridge(
       async (fake) => {
