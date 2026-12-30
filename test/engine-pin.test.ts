@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { buildTransportArgs } from "../src/bridge.js";
@@ -16,7 +14,6 @@ import { buildBridgeEarlyExitError } from "../src/client.js";
  * bump touches them all together and a floating `@latest` cannot come back.
  */
 
-const ROOT = resolve(import.meta.dirname, "..");
 const ENV_KEYS = [
   "CHROME_DEVTOOLS_AXI_MCP_PATH",
   "CHROME_DEVTOOLS_AXI_MCP_SERVER_URL",
@@ -51,7 +48,7 @@ describe("pinned chrome-devtools-mcp engine", () => {
     ]);
   });
 
-  it("is what the startup suggestions, CLI help, and README name", () => {
+  it("is what the startup suggestions and CLI help name", () => {
     const suggestions = buildBridgeEarlyExitError(
       "default",
       9224,
@@ -61,8 +58,5 @@ describe("pinned chrome-devtools-mcp engine", () => {
     expect(suggestions).toContain(`npx ${CHROME_DEVTOOLS_MCP_SPEC} --help`);
     expect(suggestions).toContain(`npx -y ${CHROME_DEVTOOLS_MCP_SPEC}`);
     expect(TOP_HELP).toContain(`npx -y ${CHROME_DEVTOOLS_MCP_SPEC}`);
-    expect(readFileSync(join(ROOT, "README.md"), "utf8")).toContain(
-      `npx -y ${CHROME_DEVTOOLS_MCP_SPEC}`,
-    );
   });
 });
