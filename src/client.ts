@@ -29,6 +29,13 @@ import {
   killWindowsProcessTree,
   readWindowsCommandLine,
 } from "./windows-process.js";
+import {
+  launchWithoutInheritedHandles,
+  type SpawnedBridge,
+  type SpawnFn,
+} from "./windows-launch.js";
+
+export type { SpawnedBridge };
 
 const DEFAULT_BRIDGE_TIMEOUT_MS = 30_000;
 const MIN_BRIDGE_TIMEOUT_MS = 1_000;
@@ -390,45 +397,50 @@ async function terminateRecordedBridge(pidInfo: PidInfo): Promise<void> {
 }
 
 /**
- * Minimal view of the spawned bridge process that {@link ensureBridge} needs:
- * an `exit` notification so a bridge that dies before reporting healthy can be
- * detected. The default {@link spawnBridgeProcess} returns a `ChildProcess`
- * (which satisfies this); tests inject a fake.
- */
-export interface SpawnedBridge {
-  on(
-    event: "exit",
-    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
-  ): void;
-}
-
-/**
  * Spawn the detached bridge process. Prefers the sibling `.ts` (dev mode, run
  * via tsx) and falls back to the built `.js`, so dev and dist behave the same.
+ *
+ * Windows goes through {@link launchWithoutInheritedHandles}, because a plain
+ * spawn there hands the bridge the caller's pipes. `platform` and `spawnFn` are
+ * injectable for tests.
  */
-function spawnBridgeProcess(port: number, sessionName: string): SpawnedBridge {
+export function spawnBridgeProcess(
+  port: number,
+  sessionName: string,
+  platform: NodeJS.Platform = process.platform,
+  spawnFn: SpawnFn = spawn,
+): SpawnedBridge {
   const bridgeScript = resolveBridgeScript(import.meta.dirname);
   const script = existsSync(bridgeScript.replace(/\.js$/, ".ts"))
     ? bridgeScript.replace(/\.js$/, ".ts")
     : bridgeScript;
   const runner = script.endsWith(".ts") ? "tsx" : "node";
+  const args = runner === "tsx" ? ["tsx", script] : [script];
+  const env = {
+    ...process.env,
+    CHROME_DEVTOOLS_AXI_PORT: String(port),
+    CHROME_DEVTOOLS_AXI_SESSION: sessionName,
+  };
 
-  const child = spawn(
-    runner === "tsx" ? "npx" : "node",
-    runner === "tsx" ? ["tsx", script] : [script],
-    {
+  const spawnDirectly = () => {
+    const child = spawnFn(runner === "tsx" ? "npx" : "node", args, {
       stdio: "ignore",
-      env: {
-        ...process.env,
-        CHROME_DEVTOOLS_AXI_PORT: String(port),
-        CHROME_DEVTOOLS_AXI_SESSION: sessionName,
-      },
+      env,
       detached: true,
-    },
+    });
+    child.unref();
+    return child;
+  };
+  if (platform !== "win32") return spawnDirectly();
+  return launchWithoutInheritedHandles(
+    runner === "tsx" ? "npx.cmd" : process.execPath,
+    args,
+    env,
+    spawnDirectly,
+    spawnFn,
   );
-  child.unref();
-  return child;
 }
+
 type SharedMcpMode = "direct" | "proxy" | null;
 
 function resolveSharedMcpMode(): SharedMcpMode {
@@ -528,10 +540,10 @@ export function buildBridgeEarlyExitError(
  * concurrent one.
  */
 export async function ensureBridge(
-  spawnBridge: (
-    port: number,
-    sessionName: string,
-  ) => SpawnedBridge = spawnBridgeProcess,
+  spawnBridge: (port: number, sessionName: string) => SpawnedBridge = (
+    port,
+    sessionName,
+  ) => spawnBridgeProcess(port, sessionName),
   notice?: PageIdentityNotice,
 ): Promise<number> {
   const sessionName = resolveSessionName();
