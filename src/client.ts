@@ -27,8 +27,11 @@ import {
 } from "./sessions.js";
 import {
   launchWithoutInheritedHandles,
+  type SpawnedBridge,
   type SpawnFn,
 } from "./windows-launch.js";
+
+export type { SpawnedBridge };
 
 const DEFAULT_BRIDGE_TIMEOUT_MS = 30_000;
 const MIN_BRIDGE_TIMEOUT_MS = 1_000;
@@ -334,19 +337,6 @@ export async function terminateBridgeProcess(
     }
   }
   await waitForProcessExit(pid, 1000);
-}
-
-/**
- * Minimal view of the spawned bridge process that {@link ensureBridge} needs:
- * an `exit` notification so a bridge that dies before reporting healthy can be
- * detected. The default {@link spawnBridgeProcess} returns a `ChildProcess`
- * (which satisfies this); tests inject a fake.
- */
-export interface SpawnedBridge {
-  on(
-    event: "exit",
-    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
-  ): void;
 }
 
 /**

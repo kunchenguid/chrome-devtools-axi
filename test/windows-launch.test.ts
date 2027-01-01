@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawnBridgeProcess } from "../src/client.js";
 import {
   launchWithoutInheritedHandles,
-  type LaunchedProcess,
+  type SpawnedBridge,
   type SpawnFn,
 } from "../src/windows-launch.js";
 
@@ -23,7 +23,7 @@ function fakeChild() {
   });
 }
 
-function exitOf(launched: LaunchedProcess) {
+function exitOf(launched: SpawnedBridge) {
   return new Promise<[number | null, NodeJS.Signals | null]>((done) =>
     launched.on("exit", (code, signal) => done([code, signal])),
   );
@@ -77,7 +77,7 @@ describe("launchWithoutInheritedHandles", () => {
   it("falls back once, forwarding its exit, when the helper cannot launch", () => {
     const helper = fakeChild();
     const direct = new EventEmitter();
-    const fallback = vi.fn(() => direct as unknown as LaunchedProcess);
+    const fallback = vi.fn(() => direct as unknown as SpawnedBridge);
     const launched = launchWithoutInheritedHandles(
       "node.exe",
       [],
@@ -90,6 +90,27 @@ describe("launchWithoutInheritedHandles", () => {
 
     helper.emit("error", new Error("ENOENT"));
     helper.emit("close", -2, null);
+    direct.emit("exit", 1, null);
+
+    expect(fallback).toHaveBeenCalledTimes(1);
+    expect(onExit).toHaveBeenCalledWith(1, null);
+  });
+
+  it("falls back once, forwarding its exit, when spawning the helper throws", () => {
+    const direct = new EventEmitter();
+    const fallback = vi.fn(() => direct as unknown as SpawnedBridge);
+    const launched = launchWithoutInheritedHandles(
+      "node.exe",
+      [],
+      {},
+      fallback,
+      () => {
+        throw Object.assign(new Error("spawn EPERM"), { code: "EPERM" });
+      },
+    );
+    const onExit = vi.fn();
+    launched.on("exit", onExit);
+
     direct.emit("exit", 1, null);
 
     expect(fallback).toHaveBeenCalledTimes(1);

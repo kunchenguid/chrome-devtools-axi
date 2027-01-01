@@ -54,7 +54,12 @@ export type SpawnFn = (
   options: SpawnOptions,
 ) => ChildProcess;
 
-export interface LaunchedProcess {
+/**
+ * Minimal view of the spawned bridge process that `ensureBridge` needs: an
+ * `exit` notification so a bridge that dies before reporting healthy can be
+ * detected. A `ChildProcess` satisfies this; tests inject a fake.
+ */
+export interface SpawnedBridge {
   on(
     event: "exit",
     listener: (code: number | null, signal: NodeJS.Signals | null) => void,
@@ -78,34 +83,39 @@ export function launchWithoutInheritedHandles(
   file: string,
   args: string[],
   env: NodeJS.ProcessEnv,
-  fallback: () => LaunchedProcess,
+  fallback: () => SpawnedBridge,
   spawnHelper: SpawnFn = spawn,
-): LaunchedProcess {
+): SpawnedBridge {
   const launched = new EventEmitter();
-  const helper = spawnHelper(
-    win32.join(
-      env.SystemRoot ?? "C:\\Windows",
-      "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-    ),
-    [
-      "-NoLogo",
-      "-NoProfile",
-      "-NonInteractive",
-      "-InputFormat",
-      "None",
-      "-Command",
-      HELPER_SCRIPT,
-    ],
-    {
-      stdio: ["pipe", "pipe", "ignore"],
-      env: {
-        ...env,
-        [FILE_ENV]: file,
-        [ARGS_ENV]: args.map(quoteArg).join(" "),
+  let helper: ChildProcess;
+  try {
+    helper = spawnHelper(
+      win32.join(
+        env.SystemRoot ?? "C:\\Windows",
+        "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      ),
+      [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-InputFormat",
+        "None",
+        "-Command",
+        HELPER_SCRIPT,
+      ],
+      {
+        stdio: ["pipe", "pipe", "ignore"],
+        env: {
+          ...env,
+          [FILE_ENV]: file,
+          [ARGS_ENV]: args.map(quoteArg).join(" "),
+        },
+        windowsHide: true,
       },
-      windowsHide: true,
-    },
-  );
+    );
+  } catch {
+    return fallback();
+  }
 
   let output = "";
   let settled = false;
