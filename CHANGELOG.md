@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.47](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.46...chrome-devtools-axi-v0.1.47) (2027-01-01)
+
+
+### Features
+
+* **cli:** add --timeout navigation timeout for open and newpage ([#197](https://github.com/kunchenguid/chrome-devtools-axi/issues/197)) ([ecb14d6](https://github.com/kunchenguid/chrome-devtools-axi/commit/ecb14d688dd78100e53f379726dccc21a57dbf04))
+* **cli:** add newpage --context for separate cookie jars ([#200](https://github.com/kunchenguid/chrome-devtools-axi/issues/200)) ([1dbdac1](https://github.com/kunchenguid/chrome-devtools-axi/commit/1dbdac1ca1122e1d2b76d889bbc8a2dd2eb2dcd7))
+* **cli:** let open and page.open require a selected tab ([#223](https://github.com/kunchenguid/chrome-devtools-axi/issues/223)) ([d017161](https://github.com/kunchenguid/chrome-devtools-axi/commit/d017161b57d46183e044aa289a79f0812ed3516c))
+
+
+### Bug Fixes
+
+* **bridge:** end chrome-devtools-mcp and Chrome on Windows teardown ([#227](https://github.com/kunchenguid/chrome-devtools-axi/issues/227)) ([6caf249](https://github.com/kunchenguid/chrome-devtools-axi/commit/6caf24922deb872d5564018d24299399c0acd81b))
+* **bridge:** hide Windows consoles during MCP discovery ([#222](https://github.com/kunchenguid/chrome-devtools-axi/issues/222)) ([f9ab890](https://github.com/kunchenguid/chrome-devtools-axi/commit/f9ab890856a091bd51a6a956abf27a37decfaeba))
+* **bridge:** pass --userDataDir with --autoConnect ([#216](https://github.com/kunchenguid/chrome-devtools-axi/issues/216)) ([e330876](https://github.com/kunchenguid/chrome-devtools-axi/commit/e330876c77a2af3120ba875f09bdfba05b068055))
+* **client:** keep the Windows bridge from holding the caller's pipes ([#226](https://github.com/kunchenguid/chrome-devtools-axi/issues/226)) ([b310029](https://github.com/kunchenguid/chrome-devtools-axi/commit/b310029d16ee22a719eeb6b12159c1ff02c93cc9))
+* preserve the new tab ID when MCP appends console errors ([#220](https://github.com/kunchenguid/chrome-devtools-axi/issues/220)) ([5640dd5](https://github.com/kunchenguid/chrome-devtools-axi/commit/5640dd52f6e58dad34eb1a6d7f2e071b2f7fd089))
+* **refs:** distinguish page mutations from snapshot generation ([#225](https://github.com/kunchenguid/chrome-devtools-axi/issues/225)) ([bcf462f](https://github.com/kunchenguid/chrome-devtools-axi/commit/bcf462f94fc5a11859ba2f73a405f663a17fe72c))
+* **run:** import the temporary script through a file URL ([#221](https://github.com/kunchenguid/chrome-devtools-axi/issues/221)) ([899e177](https://github.com/kunchenguid/chrome-devtools-axi/commit/899e1779c98013870ff5dccca0571b6f684043f7))
+
 ## [0.1.46](https://github.com/kunchenguid/chrome-devtools-axi/compare/chrome-devtools-axi-v0.1.45...chrome-devtools-axi-v0.1.46) (2026-10-28)
 
 
