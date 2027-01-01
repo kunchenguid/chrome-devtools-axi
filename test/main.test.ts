@@ -987,7 +987,10 @@ describe("navigation snapshot output", () => {
       if (url) expect(output).toContain(`url: "${url}"`);
       else expect(output).not.toContain("url:");
       if (command === "selectpage") {
-        expect(callTool).toHaveBeenCalledWith("select_page", { pageId: 7 });
+        expect(callTool).toHaveBeenCalledWith("select_page", {
+          pageId: 7,
+          bringToFront: true,
+        });
       }
       expect(process.exitCode).toBeUndefined();
     },
@@ -1044,7 +1047,10 @@ describe("navigation snapshot output", () => {
         });
       } else {
         expect(output).not.toContain("url:");
-        expect(callTool).toHaveBeenCalledWith("select_page", { pageId: 7 });
+        expect(callTool).toHaveBeenCalledWith("select_page", {
+          pageId: 7,
+          bringToFront: true,
+        });
       }
       expect(callTool.mock.calls.map(([tool]) => tool)).toContain(
         "take_snapshot",
