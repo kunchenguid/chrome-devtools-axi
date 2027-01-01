@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
 import { AddressInfo } from "node:net";
@@ -36,6 +36,7 @@ import {
   type SpawnedBridge,
   stopBridge,
   terminateBridgeProcess,
+  terminateWindowsBridge,
   waitForProcessExit,
 } from "../src/client.js";
 import { resolveSessionPidFile } from "../src/sessions.js";
@@ -681,6 +682,96 @@ describe("terminateBridgeProcess", () => {
       }
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("terminateWindowsBridge", () => {
+  const children: ChildProcess[] = [];
+  const servers: Server[] = [];
+  afterEach(async () => {
+    for (const child of children.splice(0)) child.kill("SIGKILL");
+    for (const server of servers.splice(0)) {
+      await new Promise<void>((done) => server.close(() => done()));
+    }
+  });
+
+  function startVictim(): number {
+    const child = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 30000)"],
+      { stdio: "ignore" },
+    );
+    children.push(child);
+    return child.pid as number;
+  }
+
+  /** Answers `/shutdown` with `status`, running `onRequest` with its body. */
+  async function startShutdownServer(
+    status: number,
+    onRequest: (body: unknown) => void = () => {},
+  ): Promise<number> {
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        onRequest({ url: req.url, ...JSON.parse(body) });
+        res.writeHead(status, { Connection: "close" }).end("{}");
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((done) =>
+      server.listen(0, "127.0.0.1", () => done()),
+    );
+    return (server.address() as AddressInfo).port;
+  }
+
+  it("leaves a bridge that shuts itself down alone", async () => {
+    const pid = startVictim();
+    const requests: unknown[] = [];
+    const port = await startShutdownServer(200, (body) => {
+      requests.push(body);
+      process.kill(pid, "SIGKILL");
+    });
+    const isBridge = vi.fn(() => true);
+    const killTree = vi.fn();
+
+    await terminateWindowsBridge({ pid, port }, { isBridge, killTree });
+
+    expect(requests).toEqual([{ url: "/shutdown", pid }]);
+    expect(isBridge).not.toHaveBeenCalled();
+    expect(killTree).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["refuses the request", 404],
+    ["accepts but never exits", 200],
+  ])("ends the tree of a confirmed bridge that %s", async (_name, status) => {
+    const pid = startVictim();
+    const port = await startShutdownServer(status);
+    const killTree = vi.fn((target: number) => {
+      process.kill(target, "SIGKILL");
+    });
+
+    await terminateWindowsBridge(
+      { pid, port },
+      { isBridge: () => true, killTree, shutdownWaitMs: 100 },
+    );
+
+    expect(killTree.mock.calls).toEqual([[pid]]);
+    expect(await waitForProcessExit(pid, 1000)).toBe(true);
+  });
+
+  it("never ends the tree of a pid that is not confirmed as a bridge", async () => {
+    const pid = startVictim();
+    const port = await startShutdownServer(409);
+    const killTree = vi.fn();
+
+    await terminateWindowsBridge(
+      { pid, port },
+      { isBridge: () => false, killTree },
+    );
+
+    expect(killTree).not.toHaveBeenCalled();
   });
 });
 

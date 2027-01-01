@@ -16,6 +16,7 @@ import {
   buildMcpChildEnv,
   buildTransportArgs,
   closeBridgeTransport,
+  closeTransportAndChildren,
   createBridgeServer,
   createRootsAwareBridgeClient,
   createTransport,
@@ -33,6 +34,7 @@ import {
   isBridgeClientConnected,
   isBridgeTargetReachable,
   isIdleActivity,
+  killBridgeChildren,
   PAGE_IDENTITY_CHANGED_ERROR,
   parseBridgeCallPayload,
   removePidFile,
@@ -1456,6 +1458,112 @@ function makeResponse(): { res: ServerResponse; captured: CapturedResponse } {
   }) as typeof res.end;
   return { res, captured };
 }
+
+describe("POST /shutdown", () => {
+  const client: BridgeClient = {
+    listTools: async () => ({ tools: [] }),
+    callTool: async () => ({ content: [] }),
+    close: async () => {},
+  };
+
+  async function post(body: unknown, onShutdown: () => void) {
+    const server = createBridgeServer(client, undefined, undefined, onShutdown);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const response = await fetch(`http://127.0.0.1:${port}/shutdown`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    } finally {
+      await new Promise<void>((done) => server.close(() => done()));
+    }
+  }
+
+  it("answers, then shuts down, when the pid is this bridge", async () => {
+    const onShutdown = vi.fn();
+    await expect(post({ pid: process.pid }, onShutdown)).resolves.toEqual({
+      status: 200,
+      body: { status: "stopping" },
+    });
+    expect(onShutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ pid: process.pid + 1 }, {}, null])(
+    "refuses %j, which names another process",
+    async (body) => {
+      const onShutdown = vi.fn();
+      expect((await post(body, onShutdown)).status).toBe(409);
+      expect(onShutdown).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a rebound request", async () => {
+    const onShutdown = vi.fn();
+    const { res, captured } = makeResponse();
+    await handleBridgeRequest(
+      client,
+      makeRequest(
+        "POST",
+        "/shutdown",
+        { host: "evil.example" },
+        JSON.stringify({ pid: process.pid }),
+      ),
+      res,
+      undefined,
+      undefined,
+      undefined,
+      onShutdown,
+    );
+    expect(captured.statusCode).toBe(403);
+    expect(onShutdown).not.toHaveBeenCalled();
+  });
+});
+
+describe("closeTransportAndChildren", () => {
+  const transport = (closeMs: number) => ({
+    transport: {
+      start: async () => {},
+      send: async () => {},
+      close: () => new Promise<void>((done) => setTimeout(done, closeMs)),
+    },
+  });
+
+  it.each([
+    ["a stuck Windows server", "win32", 42, 200, [[42]]],
+    ["a Windows server that closes in time", "win32", 42, 0, []],
+    ["a remote session", "win32", null, 200, []],
+    ["a stuck server elsewhere", "linux", 42, 200, []],
+  ] as const)("handles %s", async (_name, platform, pid, closeMs, kills) => {
+    const killTree = vi.fn();
+    await closeTransportAndChildren(transport(closeMs), pid, {
+      platform,
+      killTree,
+      graceMs: 50,
+    });
+    expect(killTree.mock.calls).toEqual(kills);
+  });
+});
+
+describe("killBridgeChildren", () => {
+  it("signals the process group off Windows", () => {
+    const killTree = vi.fn();
+    const signal = vi.fn();
+    killBridgeChildren(42, { platform: "linux", killTree, signal });
+    expect(signal.mock.calls).toEqual([[-process.pid, "SIGTERM"]]);
+    expect(killTree).not.toHaveBeenCalled();
+  });
+
+  it("ends the MCP tree on Windows while the server is still attached", () => {
+    const killTree = vi.fn();
+    const signal = vi.fn();
+    killBridgeChildren(42, { platform: "win32", killTree, signal });
+    killBridgeChildren(null, { platform: "win32", killTree, signal });
+    expect(killTree.mock.calls).toEqual([[42]]);
+    expect(signal).not.toHaveBeenCalled();
+  });
+});
 
 describe("handleBridgeRequest /health", () => {
   it("returns 200 ok for shallow /health when MCP is connected", async () => {
