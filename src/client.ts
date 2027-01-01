@@ -1005,8 +1005,9 @@ export async function getSessionSnapshotIfRunning(): Promise<string | null> {
 /**
  * Stop the bridge process. Waits for the bridge PID to actually exit (bounded
  * poll) before escalating to a forced kill of the entire detached process
- * group (the process tree on Windows), so chrome-devtools-mcp + Chrome children get reaped together rather
- * than orphaned. Resolves once the bridge process is gone.
+ * group (the process tree on Windows), so chrome-devtools-mcp + Chrome children
+ * get reaped together rather than orphaned. Resolves once the bridge process is
+ * gone.
  */
 export async function stopBridge(): Promise<boolean> {
   const pidInfo = readPidFile();
