@@ -4,6 +4,7 @@
  * Selects either a local/proxy stdio session or a direct Streamable HTTP
  * session and maintains it persistently. Exposes a simple HTTP API:
  *   POST /call  { name, args }  → { result }
+ *   POST /shutdown { pid }      → { status: "stopping" }, or 409 when pid is not this bridge
  *   GET  /tools                 → [{ name, description }]
  *   GET  /health                → { status: "ok", session } or 503 { status: "error", error }
  *   GET  /health?deep=1         → also verifies the attached CDP target; 503 may include reason,
@@ -69,6 +70,7 @@ import {
   resolveSessionPidFile,
   resolveSessionPort,
 } from "./sessions.js";
+import { killWindowsProcessTree } from "./windows-process.js";
 
 // Re-exported so existing bridge consumers keep a single import surface; the
 // definitions live in the MCP-free ./bridge-script.js (see its header).
@@ -517,6 +519,28 @@ async function handleCallRequest(
   writeJson(res, 200, { result: text });
 }
 
+/**
+ * Graceful stop for platforms without a catchable SIGTERM. The body names the
+ * pid the caller recorded, so a stale PID file cannot stop another session's
+ * bridge that now owns the port.
+ */
+async function handleShutdownRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  onShutdown: () => void,
+): Promise<void> {
+  const payload: unknown = JSON.parse(await readRequestBody(req));
+  const pid = (payload as { pid?: unknown } | null)?.pid;
+  if (pid !== process.pid) {
+    writeJson(res, 409, { error: "pid does not match this bridge" });
+    return;
+  }
+  // A kept-alive connection would hold up the server close that follows.
+  res.setHeader("Connection", "close");
+  res.once("close", onShutdown);
+  writeJson(res, 200, { status: "stopping" });
+}
+
 export async function handleBridgeRequest(
   client: BridgeClient,
   req: IncomingMessage,
@@ -524,11 +548,12 @@ export async function handleBridgeRequest(
   sessionName?: string,
   logForbidden?: (message: string) => void,
   onPageIdentityChanged?: () => boolean | void,
+  onShutdown?: () => void,
 ): Promise<void> {
   res.setHeader("Content-Type", "application/json");
 
   // Reject rebound requests before any routing - see isRequestAllowed and
-  // GHSA-x439-jhfh-v9x2. This gate covers /health, /tools, and /call alike.
+  // GHSA-x439-jhfh-v9x2. This gate covers every route alike.
   if (!isRequestAllowed(req)) {
     // Log the refusal so an operator can tell a mis-configured client apart
     // from an actual rebinding attempt. Injected (not a direct
@@ -591,6 +616,11 @@ export async function handleBridgeRequest(
       await handleCallRequest(client, req, res, onPageIdentityChanged);
       return;
     }
+
+    if (req.method === "POST" && req.url === "/shutdown" && onShutdown) {
+      await handleShutdownRequest(req, res, onShutdown);
+      return;
+    }
   } catch (error) {
     writeJson(res, 500, { error: getErrorMessage(error) });
     return;
@@ -611,6 +641,7 @@ export function createBridgeServer(
   client: BridgeClient,
   sessionName?: string,
   idle?: IdleTracker,
+  onShutdown?: () => void,
 ): Server {
   return createServer((req, res) => {
     const end = idle?.begin();
@@ -622,6 +653,7 @@ export function createBridgeServer(
       sessionName,
       logBridgeMessage,
       clearSelectedPageId,
+      onShutdown,
     );
   });
 }
@@ -1066,6 +1098,69 @@ export async function closeBridgeTransport(
   }
 }
 
+/**
+ * How long a closing chrome-devtools-mcp may take on Windows before its process
+ * tree is ended. Must stay below the 2s after which the SDK kills its direct
+ * child: that child is usually the npx shell, and once it is gone its
+ * descendants (the real server and Chrome) can no longer be found.
+ */
+const WINDOWS_MCP_CLOSE_GRACE_MS = 1_500;
+
+/**
+ * {@link closeBridgeTransport}, plus the cleanup Windows needs when the stdio
+ * server does not end on its own. `mcpPid` is null for a remote HTTP session.
+ */
+export async function closeTransportAndChildren(
+  bridgeTransport: BridgeTransport,
+  mcpPid: number | null,
+  deps: {
+    platform?: NodeJS.Platform;
+    killTree?: (pid: number) => void;
+    graceMs?: number;
+  } = {},
+): Promise<void> {
+  const { platform = process.platform, killTree = killWindowsProcessTree } =
+    deps;
+  if (platform !== "win32" || mcpPid === null) {
+    await closeBridgeTransport(bridgeTransport);
+    return;
+  }
+  const timer = setTimeout(
+    () => killTree(mcpPid),
+    deps.graceMs ?? WINDOWS_MCP_CLOSE_GRACE_MS,
+  );
+  try {
+    await closeBridgeTransport(bridgeTransport);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Last-chance, synchronous cleanup of stdio children as the bridge exits.
+ * POSIX signals the process group the detached bridge leads. Windows has no
+ * groups, so it ends the tree under `mcpPid`, which is null once the transport
+ * has closed.
+ */
+export function killBridgeChildren(
+  mcpPid: number | null,
+  deps: {
+    platform?: NodeJS.Platform;
+    killTree?: (pid: number) => void;
+    signal?: (pid: number, signal: NodeJS.Signals) => void;
+  } = {},
+): void {
+  if ((deps.platform ?? process.platform) === "win32") {
+    if (mcpPid !== null) (deps.killTree ?? killWindowsProcessTree)(mcpPid);
+    return;
+  }
+  try {
+    (deps.signal ?? process.kill)(-process.pid, "SIGTERM");
+  } catch {
+    // Already dead or not a group leader
+  }
+}
+
 function createBridgeClient(): Client {
   // Declare the `roots` capability so chrome-devtools-mcp asks us for workspace
   // roots (via `roots/list`) instead of restricting every file write to the OS
@@ -1225,7 +1320,16 @@ export async function runBridge(port = resolveSessionPort()): Promise<void> {
           void shutdown();
         })
       : undefined;
-  const server = createBridgeServer(bridgeClient, sessionName, idle);
+  const mcpPid = () =>
+    bridgeTransport.transport instanceof StdioClientTransport
+      ? bridgeTransport.transport.pid
+      : null;
+  const server = createBridgeServer(
+    bridgeClient,
+    sessionName,
+    idle,
+    () => void shutdown(),
+  );
   server.on("error", (error: NodeJS.ErrnoException) => {
     handleBridgeServerError(error, port);
   });
@@ -1241,7 +1345,7 @@ export async function runBridge(port = resolveSessionPort()): Promise<void> {
     shuttingDown = true;
     removePidFile();
     await closeServer(server);
-    await closeBridgeTransport(bridgeTransport);
+    await closeTransportAndChildren(bridgeTransport, mcpPid());
     process.exit(0);
   };
 
@@ -1258,16 +1362,12 @@ export async function runBridge(port = resolveSessionPort()): Promise<void> {
     void shutdown();
   };
 
-  // Kill our entire process group on exit so chrome-devtools-mcp children
-  // don't survive as orphans. The bridge is spawned with detached:true,
-  // making it a process group leader — all children share our PGID.
+  // Kill everything we started on exit so chrome-devtools-mcp children don't
+  // survive as orphans. The bridge is spawned with detached:true, making it a
+  // process group leader on POSIX — all children share our PGID.
   process.on("exit", () => {
     removePidFile();
-    try {
-      process.kill(-process.pid, "SIGTERM");
-    } catch {
-      // Already dead or not a group leader
-    }
+    killBridgeChildren(mcpPid());
   });
 
   process.on("SIGTERM", () => {

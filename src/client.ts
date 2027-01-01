@@ -25,11 +25,20 @@ import {
   resolveSessionPidFile,
   resolveSessionPort,
 } from "./sessions.js";
+import {
+  killWindowsProcessTree,
+  readWindowsCommandLine,
+} from "./windows-process.js";
 
 const DEFAULT_BRIDGE_TIMEOUT_MS = 30_000;
 const MIN_BRIDGE_TIMEOUT_MS = 1_000;
 const HEALTH_TIMEOUT_MS = 2_000;
 const DEEP_HEALTH_TIMEOUT_MS = 5_000;
+/**
+ * How long a Windows bridge that accepted `/shutdown` gets to finish. It must
+ * outlast the bridge's own cleanup of an unresponsive chrome-devtools-mcp.
+ */
+const WINDOWS_SHUTDOWN_WAIT_MS = 6_000;
 
 /**
  * Resolve the bridge readiness deadline in milliseconds.
@@ -268,10 +277,13 @@ export async function waitForProcessExit(
 
 function isBridgeProcess(pid: number): boolean {
   try {
-    const command = execFileSync("ps", ["-p", String(pid), "-o", "command="], {
-      encoding: "utf-8",
-      timeout: 1000,
-    });
+    const command =
+      process.platform === "win32"
+        ? readWindowsCommandLine(pid)
+        : execFileSync("ps", ["-p", String(pid), "-o", "command="], {
+            encoding: "utf-8",
+            timeout: 1000,
+          });
     return command.includes("chrome-devtools-axi-bridge");
   } catch {
     return false;
@@ -330,6 +342,51 @@ export async function terminateBridgeProcess(
     }
   }
   await waitForProcessExit(pid, 1000);
+}
+
+/**
+ * Windows counterpart of {@link terminateBridgeProcess}, where SIGTERM cannot be
+ * caught and there is no process group to signal.
+ *
+ * Asks the bridge to shut itself down first. The request names the recorded pid
+ * and only that process accepts it, so a bridge that replaced it on the same
+ * port is left alone. If the bridge does not answer or does not finish, its
+ * whole tree is ended, but only once `isBridge` confirms the pid still belongs
+ * to a bridge. An unconfirmed pid gets the single-process kill POSIX gives it.
+ */
+export async function terminateWindowsBridge(
+  { pid, port }: PidInfo,
+  deps: {
+    isBridge?: (pid: number) => boolean;
+    killTree?: (pid: number) => void;
+    shutdownWaitMs?: number;
+  } = {},
+): Promise<void> {
+  if (!isProcessAlive(pid)) return;
+  try {
+    await httpPost(port, "/shutdown", { pid }, HEALTH_TIMEOUT_MS);
+    const waitMs = deps.shutdownWaitMs ?? WINDOWS_SHUTDOWN_WAIT_MS;
+    if (await waitForProcessExit(pid, waitMs)) return;
+  } catch {
+    // Unresponsive, a different bridge, or one too old to know the route.
+  }
+  if (!isProcessAlive(pid)) return;
+  if ((deps.isBridge ?? isBridgeProcess)(pid)) {
+    (deps.killTree ?? killWindowsProcessTree)(pid);
+    if (await waitForProcessExit(pid, 1000)) return;
+  }
+  await terminateBridgeProcess(pid);
+}
+
+/** Terminate the bridge a PID file records, using what the platform offers. */
+async function terminateRecordedBridge(pidInfo: PidInfo): Promise<void> {
+  if (process.platform === "win32") {
+    await terminateWindowsBridge(pidInfo);
+    return;
+  }
+  await terminateBridgeProcess(pidInfo.pid, {
+    killProcessGroup: isBridgeProcess(pidInfo.pid),
+  });
 }
 
 /**
@@ -494,9 +551,7 @@ export async function ensureBridge(
     ) {
       return pidInfo.port;
     }
-    await terminateBridgeProcess(pidInfo.pid, {
-      killProcessGroup: isBridgeProcess(pidInfo.pid),
-    });
+    await terminateRecordedBridge(pidInfo);
   }
 
   // MCP page ids reset with a new process; a leftover session id would
@@ -949,17 +1004,16 @@ export async function getSessionSnapshotIfRunning(): Promise<string | null> {
 
 /**
  * Stop the bridge process. Waits for the bridge PID to actually exit (bounded
- * poll, ~2s) before escalating to SIGKILL on the entire detached process
- * group, so chrome-devtools-mcp + Chrome children get reaped together rather
- * than orphaned. Resolves once the bridge process is gone.
+ * poll) before escalating to a forced kill of the entire detached process
+ * group (the process tree on Windows), so chrome-devtools-mcp + Chrome children
+ * get reaped together rather than orphaned. Resolves once the bridge process is
+ * gone.
  */
 export async function stopBridge(): Promise<boolean> {
   const pidInfo = readPidFile();
   if (!pidInfo) return false;
   if (!isProcessAlive(pidInfo.pid)) return false;
-  await terminateBridgeProcess(pidInfo.pid, {
-    killProcessGroup: isBridgeProcess(pidInfo.pid),
-  });
+  await terminateRecordedBridge(pidInfo);
   clearSelectedPageId();
   return true;
 }
