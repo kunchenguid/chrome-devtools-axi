@@ -4,6 +4,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { terminateWindowsBridge } from "../src/client.js";
 
 /**
  * Runs the real bridge process, detached as `ensureBridge` spawns it, against
@@ -15,6 +16,7 @@ import { afterEach, describe, expect, it } from "vitest";
 const ROOT = resolve(import.meta.dirname, "..");
 const BRIDGE_SOURCE = join(ROOT, "bin", "chrome-devtools-axi-bridge.ts");
 const FAKE_MCP = join(import.meta.dirname, "fixtures", "fake-mcp-server.mjs");
+const STUCK_MCP = join(import.meta.dirname, "fixtures", "stuck-mcp-server.mjs");
 const SESSION = "lifecycle-test";
 
 interface RunningBridge {
@@ -79,6 +81,8 @@ async function startBridge(
     env: {
       ...env,
       HOME: home,
+      // Windows resolves the home directory from USERPROFILE instead.
+      USERPROFILE: home,
       CHROME_DEVTOOLS_AXI_SESSION: SESSION,
       CHROME_DEVTOOLS_AXI_PORT: String(await freePort()),
       CHROME_DEVTOOLS_AXI_MCP_PATH: FAKE_MCP,
@@ -125,10 +129,14 @@ async function startBridge(
 
 afterEach(() => {
   for (const running of started.splice(0)) {
-    for (const pid of [running.child.pid, running.mcpPid]) {
+    const browserPidFile = join(running.home, "fake-browser.pid");
+    const browserPid = existsSync(browserPidFile)
+      ? Number(readFileSync(browserPidFile, "utf8"))
+      : 0;
+    for (const pid of [running.child.pid, running.mcpPid, browserPid]) {
       if (pid && isAlive(pid)) process.kill(pid, "SIGKILL");
     }
-    rmSync(running.home, { recursive: true, force: true });
+    rmSync(running.home, { recursive: true, force: true, maxRetries: 10 });
   }
 });
 
@@ -172,5 +180,59 @@ describe("bridge process lifecycle", () => {
       withTimeout(running.exited, 8_000, "bridge exit after MCP server died"),
     ).resolves.toBe(0);
     expect(existsSync(running.pidFile)).toBe(false);
+  }, 30_000);
+});
+
+describe.runIf(process.platform === "win32")("Windows bridge teardown", () => {
+  async function startStuckBridge() {
+    const running = await startBridge({
+      CHROME_DEVTOOLS_AXI_MCP_PATH: STUCK_MCP,
+    });
+    const record = JSON.parse(readFileSync(running.pidFile, "utf8")) as {
+      pid: number;
+      port: number;
+    };
+    const browserPid = Number(
+      readFileSync(join(running.home, "fake-browser.pid"), "utf8"),
+    );
+    expect(isAlive(browserPid)).toBe(true);
+    return { running, record, browserPid };
+  }
+
+  async function expectGone(...pids: number[]) {
+    await withTimeout(
+      (async () => {
+        while (pids.some(isAlive)) {
+          await new Promise((settle) => setTimeout(settle, 50));
+        }
+      })(),
+      5_000,
+      "process tree exit",
+    );
+  }
+
+  it("ends a stuck MCP server and its browser on a graceful shutdown", async () => {
+    const { running, record, browserPid } = await startStuckBridge();
+
+    await terminateWindowsBridge(record, {
+      isBridge: () => {
+        throw new Error("escalated instead of shutting down gracefully");
+      },
+    });
+
+    await expect(running.exited).resolves.toBe(0);
+    expect(existsSync(running.pidFile)).toBe(false);
+    await expectGone(running.mcpPid, browserPid);
+  }, 30_000);
+
+  it("ends the whole tree of a bridge that does not answer", async () => {
+    const { running, record, browserPid } = await startStuckBridge();
+
+    // Nothing listens on port 1, so only the real identity check and the real
+    // tree kill are left.
+    await terminateWindowsBridge({ pid: record.pid, port: 1 });
+
+    await running.exited;
+    await expectGone(record.pid, running.mcpPid, browserPid);
   }, 30_000);
 });
